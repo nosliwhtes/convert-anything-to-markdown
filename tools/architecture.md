@@ -1,3 +1,5 @@
+> This page describes the historical Python implementation in `src/`. For the current CLI, see the [native implementation guide](../blood/cam/README.md) and [format table](../README.md#convert-files).
+
 # Architecture
 
 ## Request flow

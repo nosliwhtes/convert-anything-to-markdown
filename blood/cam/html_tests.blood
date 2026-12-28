@@ -1,0 +1,81 @@
+namespace cam
+
+test "html decodes entities once and preserves case and Unicode boundaries" {
+    assert html_to_markdown("<title>T &amp;lt;</title><p>&Eacute; &eacute; &#x1f375; &euro; &alpha;</p>") == "# T &amp;lt;\n\nÉ é 🍵 € α"
+    assert html_to_markdown("<p>A &amp; 1234567🌍</p>") == "A & 1234567🌍"
+    assert html_to_markdown("<p>A&nbsp;&nbsp;B</p>") == "A B"
+}
+
+test "html blocks always close links without stale string offsets" {
+    assert html_to_markdown("<p>long prefix <a href='/a'>X</p></a><p>ok</p>") == "long prefix [X](/a)\n\nok"
+    assert html_to_markdown("<p>one<a href='/x'></a> two</p>") == "one two"
+    assert html_to_markdown("<p><a href='/x'>É <b>tea</b></a></p>") == "[É **tea**](/x)"
+}
+
+test "html separates formatting from untrusted text and URL delimiters" {
+    let text = html_to_markdown("<a href='JaVaScRiPt&#58;alert(1)'>keep</a> <a href='data:text/html,abc'>this</a>")
+    assert text == "keep this"
+    assert html_to_markdown("<a href='a b(c)'>price [x]</a>") == r"[price \[x\]](a%20b%28c%29)"
+    assert html_to_markdown("<p>&lt;script&gt; [x](javascript:y)</p>") == r"&lt;script&gt; \[x\](javascript:y)"
+    assert html_to_markdown("<img alt='A &amp; B' src='images/a b.png'>") == "![A & B](images/a%20b.png)"
+    assert html_to_markdown("<img src='file:///tmp/data' alt='local'>") == "local"
+}
+
+test "html pre emits a single matching fence and preserves literal whitespace" {
+    let text = "<pre><code>  x &lt; y\n```\nend</code></pre><p>tail</p>"
+    assert html_to_markdown(text) == "````\n  x < y\n```\nend\n````\n\ntail"
+    assert html_to_markdown("<pre>unclosed") == "```\nunclosed\n```"
+    assert html_to_markdown("<code>a`b</code>") == "``a`b``"
+}
+
+test "html handles less than signs and comparisons in raw script content" {
+    assert html_to_markdown("<p>1 < 2</p><script>if (x<y) { foo(); }</script><p>3</p>") == "1 &lt; 2\n\n3"
+    assert html_to_markdown("<style>.a { background: url('x<y') }</STYLE><p>visible</p>") == "visible"
+    assert html_to_markdown("<pre>x<script>hidden()</script>y</pre>") == "```\nxy\n```"
+    assert html_to_markdown("<p>tail <") == "tail &lt;"
+    assert html_get_attr("name >","href").is_none()
+}
+
+test "html implicit table cell and row endings retain inline markup" {
+    let text = "<table><tr><th>Name<th>Value<tr><td><a href='/x'>Tea</a><td><b>A</b><br>B<script>ignored()</script></table>"
+    assert html_to_markdown(text) == "| Name | Value |\n| --- | --- |\n| [Tea](/x) | **A** B |"
+}
+
+test "html preserves ordered list values nested items and quote depth" {
+    let text = "<ol start='3'><li><p>First</p><ul><li>child</li></ul></li><li>next</li><li value='9'>ninth</li></ol>"
+    let md = html_to_markdown(text)
+    assert md.starts_with("3. First")
+    assert md.contains("\n    - child")
+    assert md.contains("4. next")
+    assert md.ends_with("9. ninth")
+    assert html_to_markdown("<blockquote><blockquote>A<br>B</blockquote></blockquote>") == "> > A  \n> > B"
+}
+
+test "html escapes table text once while preserving generated links" {
+    let md = html_to_markdown("<table><caption>Tea types</caption><tr><td>&lt;b&gt;[x] *a*|b<td><a href='/x?a=1&amp;b=2'>link</a></table>")
+    assert md.starts_with("Tea types\n\n")
+    assert md.contains(r"| &lt;b&gt;\[x\] \*a\*\|b | [link](/x?a=1&amp;b=2) |")
+}
+
+test "html preserves leading spaces and links wrapping headings" {
+    assert html_to_markdown("<p>text<em> word</em><strong> and more </strong>today</p>") == "text *word* **and more** today"
+    assert html_to_markdown("<a href='/next'><h2>Next</h2></a>") == "## [Next](/next)"
+    assert html_to_markdown("<p>line <br> next</p>") == "line  \nnext"
+}
+
+test "html malformed nested fragments never lose the preceding paragraph" {
+    let fragments = [
+        "<", "<!--", "<script>", "<pre>", "</pre>", "<table><tr><td>",
+        "<a href='/x'>", "</a>", "<a href='javascript&#58;1'>", "<i>",
+        "<h2>", "</p>", "</table>", "<br>", "<b title='", "</li>",
+        "&amp;茶🍵", "<code>`", "<a href=/>", "<img alt='tea' src='data:text/foo,abc'>",
+    ]
+    for left in fragments {
+        for right in fragments {
+            let text = html_to_markdown("<p>Safe</p>$left Γ$right tail</a></td></tr></table>")
+            assert text.starts_with("Safe")
+            assert !text.contains("](javascript:")
+            assert !text.contains("](data:")
+        }
+    }
+}

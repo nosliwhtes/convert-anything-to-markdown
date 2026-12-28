@@ -6,17 +6,70 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
+      # Avoid requesting three scarce macOS runners at once.
+      max-parallel: 2
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.12", "3.11", "3.10"]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Reuse one runner per OS for Blood. The Python matrix remains required.
+      - name: Verify and unpack Blood 0.0.26
+        if: matrix.python-version == '3.12'
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64)
+              host=linux-x86_64
+              digest=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;;
+            macOS/ARM64)
+              host=macos-arm64
+              digest=d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028 ;;
+            *) echo "Unsupported Blood host $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          curl --proto '=https' -fsSL --retry 3 -o blood.tar.gz \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-$host.tar.gz"
+          echo "$digest  blood.tar.gz" | shasum -a 256 -c -
+          mkdir blood-tools
+          tar -xzf blood.tar.gz -C blood-tools
+          echo "$RUNNER_TEMP/blood-tools" >> "$GITHUB_PATH"
+
+      - name: Check, test and build the native converter
+        if: matrix.python-version == '3.12'
+        shell: bash
+        working-directory: blood/cam
+        run: |
+          blood --version
+          blood pkg fetch
+          blood --frozen check
+          blood --frozen lint
+          blood --frozen test --release --engine native
+          blood --frozen build --release -o cam
+          ./cam --version
+
+      - name: Exercise the binary without external helpers
+        if: matrix.python-version == '3.12'
+        shell: bash
+        working-directory: blood/cam
+        run: |
+          work=$(mktemp -d)
+          printf 'name,units\ntea,12\n' > "$work/tea.csv"
+          PATH='' ./cam --json --no-frontmatter -o "$work/out" "$work/tea.csv" > "$work/report.json"
+          jq -e '.summary.succeeded == 1 and .results[0].fallback_chain == ["csv"]' "$work/report.json"
+          printf '| name | units |\n| --- | --- |\n| tea | 12 |\n' | cmp - "$work/out/tea.md"
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0

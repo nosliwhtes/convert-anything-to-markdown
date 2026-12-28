@@ -1,0 +1,35 @@
+namespace cam
+
+test "vcard parses quoted parameters, group prefixes and escaped components" {
+    let card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Ada\r\nitem1.ADR;TYPE=\"HOME,VOICE\";LABEL=\"A; B: C\":;;Main\\; Plaza;Town;CA;12345;USA\r\nN:One\\;Two;Ada;;;\r\nCATEGORIES:Red\\, blue,Green\r\nEND:VCARD\r\n"
+    let .Ok { e } = extract_vcf("people.vcf", card) else { assert false; return }
+    assert e.markdown.contains("Type: HOME,VOICE")
+    assert e.markdown.contains("Street: Main; Plaza\n  - City: Town")
+    assert e.markdown.contains("Family: One;Two\n  - Given: Ada")
+    assert e.markdown.contains("  - Red, blue\n  - Green")
+}
+
+test "vcard handles soft breaks legacy charset folded lines and all contacts" {
+    let card = "\u{feff}BEGIN:VCARD\r\nVERSION:2.1\r\nFN;ENCODING=QUOTED-PRINTABLE;CHARSET=ISO-8859-1:Andr=E9\r\nNOTE;ENCODING=QUOTED-PRINTABLE:Caf=C3=A9 =\r\nmeeting\r\nURL:https://example.org/?x=\r\nTEL:123\r\nEND:VCARD\r\nbegin:vcard\r\nversion:3.0\r\nfn:Grace\r\n Hopper\r\nEMAIL;HOME:test@example.org\r\nEMAIL;WORK:work@example.org\r\nend:vcard\r\n"
+    let .Ok { e } = extract_vcf("people.vcf", card) else { assert false; return }
+    assert e.markdown.starts_with("## André")
+    assert e.markdown.contains("Café meeting")
+    assert e.markdown.contains("https://example.org/?x=\n")
+    assert e.markdown.contains("Telephone:** 123")
+    assert e.markdown.contains("## GraceHopper")
+    assert e.markdown.contains("HOME: test@example.org\n  - WORK: work@example.org")
+}
+
+test "vcard keeps notes inline and literal, including a leading dash" {
+    let card = "BEGIN:VCARD\nVERSION:4.0\nFN:A\\nB\nNOTE:- literal\\n# title <div>\nEND:VCARD"
+    let .Ok { e } = extract_vcf("people.vcf", card) else { assert false; return }
+    assert e.markdown.contains("## A<br>B\n")
+    assert e.markdown.contains("Note:** - literal<br># title &lt;div&gt;")
+}
+
+test "vcard rejects empty required fields and incomplete multi-contact files" {
+    let valid = "BEGIN:VCARD\nVERSION:3.0\nFN:Ada\nEND:VCARD\n"
+    for bad in ["BEGIN:VCARD\nVERSION:3.0\nFN: \nEND:VCARD", "BEGIN:VCARD\nVERSION:\nFN:A\nEND:VCARD", "BEGIN:VCARD\nFN:A", "END:VCARD", "BEGIN:VCARD\nBEGIN:VCARD\nEND:VCARD"] {
+        assert extract_vcf("bad.vcf", "$valid$bad") is .Failed { .. }
+    }
+}

@@ -1,0 +1,43 @@
+namespace cam
+
+test "csv delimiter checks quoted logical rows and retains the ambiguous dialect priority" {
+    assert csv_guess_delimiter("a,\"b;c\"\n1,\"2;3\"\n") == 44
+    assert csv_guess_delimiter("a,\"b;c\nd\"\n1,\"2;3\"\n") == 44
+    assert csv_guess_delimiter("\"a;b\"\n\"c;d\"\n") == 44
+    assert csv_guess_delimiter("a;1,2\nb;3,4\n") == 59
+    assert csv_guess_delimiter("a\tb\n1\t2\n") == 9
+    assert csv_guess_delimiter("a|b\n\n1|2\n") == 124
+    assert csv_guess_delimiter("name\nhello\n") == 44
+}
+
+test "csv preserves internal spaces, blank fields and quoted line breaks" {
+    let input = "\u{feff}a,b\r\n\r\n\"x  y\",\"line 1\r\nline 2\"\r\n,\r\n"
+    let .Ok { e } = extract_csv("a.csv", input) else { assert false; return }
+    assert e.markdown == "| a | b |\n| --- | --- |\n| x  y | line 1 line 2 |\n|  |  |\n"
+    assert extract_csv("bad.csv", "a,b\n\"unclosed") is .Failed { .. }
+}
+
+test "tsv operates on decoded UTF16 data and always honors tabs" {
+    let data: Vec<u8> = [255, 254, 65, 0, 9, 0, 66, 0, 10, 0, 49, 0, 9, 0, 50, 0]
+    let .Ok { e } = extract_csv("book.TSV", data) else { assert false; return }
+    assert e.markdown == "| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+    assert e.warnings.is_empty()
+}
+
+test "table escaping preserves literal backslashes and pipes" {
+    assert escape_table_cell("x\\|y\r\n<img>&", true) == "x\\\\\\|y &lt;img&gt;&"
+    assert escape_table_cell("[link](file:///doc)", true) == "\\[link\\](file:///doc)"
+    assert escape_table_cell("[link](/doc)", false) == "[link](/doc)"
+}
+
+test "sparse tables keep the last value without quadratic padding" {
+    let rows: Vec<Vec<str>> = [["title"]]
+    for _ in 0..1000 { rows.push(["short"]) }
+    let wide = Vec.filled<str>(1000, "")
+    wide.push("last")
+    rows.push(wide)
+    let text = render_table(rows)
+    assert text.contains("\n| short |\n")
+    assert text.ends_with(" last |")
+    assert text.len() < 40_000
+}

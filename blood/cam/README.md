@@ -1,84 +1,44 @@
-# cam 2.0 — Blood package
+# Native converter
 
-`blood/cam` is the native Blood implementation of `convert-anything-md`
-(CLI names: `convert-anything-md`, `cam`). One binary converts PDFs, Office
-documents, OpenDocument files, CSV/TSV, HTML, EPUB, RTF, vCard, Markdown,
-plain text and images to GitHub-Flavored Markdown.
-
-Everything that decides behavior lives in Blood:
-
-| File | Responsibility |
-|------|----------------|
-| `main.blood` | CLI parsing, input resolution (globs, recursive walks), human and JSON output, exit codes, `deps` command |
-| `core.blood` | Types (`FileKind`, `Outcome`, `Extracted`, `Attempt`), text/path helpers, SHA-256 hex, timestamps, YAML front-matter |
-| `detect.blood` | Extension table, magic-byte sniffing, OOXML classification, scanned-PDF heuristic |
-| `table.blood` | Markdown table rendering, CSV/TSV parsing and delimiter guessing |
-| `office.blood` | DOCX, PPTX, XLSX and OpenDocument (ODT/ODS/ODP) engines over `zip` + `xml` |
-| `html.blood` | HTML to Markdown walker (headings, links, lists, quotes, code, tables) |
-| `epub.blood` | EPUB container, OPF metadata, spine-ordered chapters |
-| `vcf.blood` | vCard parser and renderer |
-| `textx.blood` | Plain text, Markdown passthrough, RTF stripper |
-| `pdfx.blood` | PDF text extraction (`pdf` package) and the `pdftoppm` + `tesseract` OCR fallback |
-| `engines.blood` | Chains, engine dispatch, optional `anydoc`/`pandoc` engines, router and output writing |
-| `deps.blood` | Optional dependency detection and per-platform install commands |
-| `tests.blood` | Unit tests (27) covering the decision core and generated OOXML/ODF/EPUB archives |
-
-Pure-Blood engines need no external libraries. Optional helpers widen
-coverage and never gate the core:
-
-- `tesseract` — OCR for images and scanned PDFs
-- `pdftoppm` (poppler) — rasterizes PDF pages for the OCR path
-- `pandoc` — higher-fidelity RTF conversion
-- `anydoc` — legacy binary Office (`.doc`, `.xls`, `.ppt`) and a fast fallback
-
-`cam deps --install` installs the missing helpers with the platform's package
-manager (apt, dnf, pacman, zypper, Homebrew, or npm for anydoc).
-
-## Build and test
+The executable entry point is `cam.main`. Build from this directory using
+the pinned Blood toolchain and Clang.
 
 ```sh
-cd blood/cam
-blood check
-blood test
-blood build --release -o cam
-./cam --version
+blood pkg fetch
+blood --frozen check
+blood --frozen lint
+blood --frozen test --release --engine native
+blood --frozen build --release -o cam
+./cam --help
 ```
 
-Install the binary as both names:
+## Conversion flow
 
-```sh
-install -m 0755 cam ~/.local/bin/convert-anything-md
-ln -sf ~/.local/bin/convert-anything-md ~/.local/bin/cam
-```
+1. `main.blood` parses flags, validates the engine and emits a typed JSON
+   report or human-readable diagnostics. `inputs.blood` resolves paths and
+   matches Unicode globs. Recursive discovery filters by supported extension.
+2. `engines.blood` reads a bounded snapshot of each regular file.
+   `detect.blood` uses extensions first, then signatures, ZIP entries and
+   text checks. A short text layer is sufficient to convert a PDF.
+3. The router filters external engines out of the chain by default. Every
+   native extractor reads the supplied bytes. A failed attempt records its
+   warning before the router tries another enabled engine.
+4. `core.blood` builds optional YAML metadata. `output.blood` allocates names
+   for the whole batch, including dry runs. It checks source identities before
+   replacement. Exclusive creates retry only on actual collisions. Use a
+   trusted output directory whose parent directories stay in place.
+5. The CLI accounts for each result and each input error in its exit status.
 
-## Engine chains
+| File | What it handles |
+|---|---|
+| `pdfx.blood`, `cmap.blood` | Blood PDF package, supplemental font decoding, separate opt-in OCR path |
+| `office.blood` | ZIP archives, validated XML parts, Office relationships and bounded tables |
+| `html.blood`, `epub.blood` | HTML rendering, entity decoding and EPUB spine resolution |
+| `table.blood` | CSV dialect detection, row parsing and GFM table output |
+| `textx.blood`, `vcf.blood` | Text decoding, Markdown, RTF and vCard |
+| `deps.blood` | Executable lookup and explicit helper installation |
 
-| Kind | Order |
-|------|-------|
-| `pdf_text` | `pdf`, `anydoc`, `pdf_ocr` |
-| `pdf_scanned` | `pdf_ocr`, `anydoc` |
-| `docx` / `pptx` / `xlsx` | native engine (`docx`/`pptx`/`xlsx`), `anydoc` |
-| `odt` / `ods` / `odp` | `odf`, `anydoc` |
-| `csv` | `csv`, `anydoc` |
-| `html` | `html` |
-| `epub` | `epub`, `anydoc` |
-| `rtf` | `rtf`, `pandoc`, `anydoc` |
-| `markdown` / `plaintext` | passthrough engines |
-| `image` | `tesseract` |
-| `vcf` | `vcf` |
-
-`--engine NAME` moves a compatible engine to the front of that kind's chain;
-an incompatible override logs a warning and keeps the default order.
-
-## Contract
-
-The CLI keeps the Python oracle's contract: exit code `0` when every input
-succeeded, `1` on mixed results, `2` when nothing succeeded; missing paths,
-unmatched globs and directories without `--recursive` count as failed
-outcomes; existing outputs use the `name (1).md` ladder unless `--overwrite`
-is passed; `--json` prints the `tool`/`version`/`output_dir`/`summary`/
-`results[]` envelope with `source`, `kind`, `ok`, `output`, `engine`, `pages`,
-`word_count`, `duration_ms`, `warnings`, `fallback_chain`, `error`.
-
-The Python implementation under `src/` remains the behavioral oracle and its
-test suite keeps running in CI; this package is the shipped v2.0 product.
+See [supported formats and limitations](../../README.md#convert-files).
+The tests construct synthetic archives and PDFs, use isolated directories and
+exercise the CLI through captured stdin, stdout and stderr. No model or
+network access is required after fetching the locked Blood packages.

@@ -7,41 +7,43 @@ pub fn pdf_error_text(e: pdf.Error) -> str {
     pdf.format_pdf_error(e)
 }
 
-pub fn extract_pdf_text(path: str, data: [u8]) -> Attempt {
+pub const PDF_NO_TEXT: str = "PDF has no extractable text layer"
+
+pub fn extract_pdf_text(_path: str, data: [u8]) -> Attempt {
     let doc = try { pdf.parse_doc(data)? } catch { e => return Attempt.Failed { msg: "pdf: ${pdf_error_text(e)}" } }
     let pages = try { pdf.collect_pages(data, mut doc)? } catch { e => return Attempt.Failed { msg: "pdf: ${pdf_error_text(e)}" } }
     let out = std.bytes.Bytes.new()
-    try { pdf.extract_all_text(data, mut doc, pages.view_of(), mut out)? } catch { e => return Attempt.Failed { msg: "pdf: ${pdf_error_text(e)}" } }
-    let text = std.text.from_utf8_lossy(out.view_of())
-    let chunks = Vec.new<str>()
-    let start: u64 = 0
-    let i: u64 = 0
-    while i < text.len() {
-        if text.byte(i) == 12 {
-            let c = trim_ws(text[start..i].clone())
-            if !c.is_empty() { chunks.push(c) }
-            start = i + 1
-        }
-        i = i + 1
+    let warnings: Vec<str> = []
+    let text = match try pdf.extract_all_text(data, mut doc, pages.view_of(), mut out) {
+        .Ok(_) => std.text.from_utf8_slice(out.view_of()) catch {
+            std.Malformed { .. } => {
+                warnings.push("Interpreted single-byte PDF text as Windows-1252")
+                std.text.from_windows_1252(out.view_of())
+            },
+        },
+        .Err(.Unsupported { what }) if what.contains("font") => {
+            mapped_pdf_text(data, mut doc, pages.view_of()) catch {
+                e => return .Failed { msg: "PDF font decoding: ${pdf_error_text(e)}" },
+            }
+        },
+        .Err(e) => return .Failed { msg: "pdf: ${pdf_error_text(e)}" },
     }
-    if start < text.len() {
-        let c = trim_ws(text[start..text.len()].clone())
-        if !c.is_empty() { chunks.push(c) }
+    let chunks: Vec<str> = []
+    for page in text.split("\u{c}") {
+        let lines: Vec<str> = []
+        for line in page.lines() { lines.push(trim_end_ws(line)) }
+        let chunk = trim_ws(std.text.join(lines, "\n"))
+        if !chunk.is_empty() { chunks.push(chunk) }
     }
     let md = std.text.join(chunks, "\n\n")
     if trim_ws(md).is_empty() {
-        return Attempt.Failed { msg: "pdf produced no text for ${base_name(path)}" }
+        return Attempt.Failed { msg: PDF_NO_TEXT }
     }
-    let body = "${trim_ws(md)}\n"
-    Attempt.Ok { e: Extracted { markdown: body.clone(), engine: "pdf".clone(), pages: Option.Some(pages.len()), word_count: word_count(body), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+    let body = "${markdown_text(trim_ws(md))}\n"
+    Attempt.Ok { e: Extracted { markdown: body.clone(), engine: "pdf", pages: Option.Some(pages.len()), word_count: word_count(body), warnings: warnings, extra: Vec.new<(str, str)>() } }
 }
 
 // ---- OCR fallback ---------------------------------------------------------
-
-pub fn temp_dir_under(base: str, tag: str) -> str needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    path_join(base, "cam-$tag-$ns")
-}
 
 pub fn ocr_image(image_path: str) -> Option<str> needs { std.sys.Host } {
     let tess = match find_on_path("tesseract") {
@@ -61,105 +63,76 @@ pub fn ocr_image(image_path: str) -> Option<str> needs { std.sys.Host } {
 pub fn ocr_image_attempt(path: str, data: [u8]) -> Attempt needs { std.sys.Host } {
     let _ = data
     if find_on_path("tesseract") is .None {
-        return Attempt.Unavailable { msg: "tesseract binary missing. Install: macOS `brew install tesseract`; Linux `apt/dnf/pacman install tesseract-ocr`; Windows https://github.com/UB-Mannheim/tesseract/wiki".clone() }
+        return Attempt.Unavailable { msg: "tesseract binary missing. Install: macOS `brew install tesseract`; Linux `apt/dnf/pacman install tesseract-ocr`; Windows https://github.com/UB-Mannheim/tesseract/wiki" }
     }
     let text = match ocr_image(path) {
         .Some(t) => trim_ws(t),
         .None => return Attempt.Failed { msg: "OCR failed on ${base_name(path)}" },
     }
-    let stem = file_stem(path)
-    let md = if text.is_empty() {
-        "# $stem\n\n_(No text detected in image.)_\n"
-    } else {
-        "# $stem\n\n$text\n"
-    }
-    Attempt.Ok { e: Extracted { markdown: md.clone(), engine: "tesseract".clone(), pages: Option.None, word_count: word_count(text), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
-}
-
-fn pdf_ocr_image_name(files: [str], prefix: str, n: u64) -> Option<str> {
-    // pdftoppm names pages <prefix>-<n>.png (zero padded to the page count width).
-    for f in files {
-        let name = base_name(f)
-        if name.starts_with(prefix) && name.ends_with(".png") {
-            let stem = name[0..name.len() - 4].clone()
-            let dash = find_last_byte(stem, 45)
-            if dash >= 0 {
-                let tail = stem[dash.to_u64() + 1..stem.len()].clone()
-                let v = std.num.parse_u64(tail) ?? 0
-                if v == n { return Option.Some(f.clone()) }
-            }
-        }
-    }
-    Option.None
+    let stem = markdown_text(file_stem(path))
+    if text.is_empty() { return .Failed { msg: "OCR found no text in ${base_name(path)}" } }
+    let md = "# $stem\n\n${markdown_text(text)}\n"
+    Attempt.Ok { e: Extracted { markdown: md.clone(), engine: "tesseract", pages: Option.None, word_count: word_count(text), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
 }
 
 pub fn extract_pdf_ocr(path: str, data: [u8]) -> Attempt needs { std.sys.Host } {
     let _ = data
-    let tess = match find_on_path("tesseract") {
-        .Some(_) => true,
-        .None => false,
-    }
-    if !tess {
-        return Attempt.Unavailable { msg: "tesseract binary is not on PATH — install tesseract-ocr (Linux), brew install tesseract (macOS), or https://github.com/UB-Mannheim/tesseract/wiki (Windows)".clone() }
+    if find_on_path("tesseract").is_none() {
+        return .Unavailable { msg: "tesseract is missing (see cam deps)" }
     }
     let poppler = match find_on_path("pdftoppm") {
         .Some(p) => p,
-        .None => return Attempt.Unavailable { msg: "pdftoppm is not on PATH — install poppler-utils (Linux), brew install poppler (macOS), or poppler for Windows".clone() },
+        .None => return Attempt.Unavailable { msg: "pdftoppm is not on PATH — install poppler-utils (Linux), brew install poppler (macOS), or poppler for Windows" },
     }
-    let base_tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let tmp = temp_dir_under(base_tmp, "ocr")
-    try { std.sys.Fs.make_dir_all(tmp)? } catch { std.sys.IoError { .. } => return Attempt.Failed { msg: "cannot create temp dir for OCR" } }
+    let temp = std.r#test.TempDir.with_prefix("cam-ocr") catch {
+        std.sys.IoError { .. } => return .Failed { msg: "cannot create private OCR directory" },
+    }
+    defer { temp.close_quiet() }
+    let tmp = temp.path()
     let prefix = "page"
     let out_prefix = path_join(tmp, prefix)
     let cmd = std.sys.command(poppler)
     for a in ["-png", "-r", "200", "-q", path.clone(), out_prefix.clone()] { std.sys.arg(mut cmd, a) }
     std.sys.timeout(mut cmd, 600_000_000_000)
-    let run = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => { cleanup_dir(tmp); return Attempt.Failed { msg: "pdftoppm could not run for ${base_name(path)}" } }, std.sys.Nonzero { .. } => { cleanup_dir(tmp); return Attempt.Failed { msg: "pdftoppm failed on ${base_name(path)}" } } }
-    let _ = run
-    let entries = try { std.sys.Fs.list(tmp)? } catch { std.sys.IoError { .. } => { cleanup_dir(tmp); return Attempt.Failed { msg: "cannot list OCR temp dir" } } }
-    let files = Vec.new<str>()
-    let mut_count: u64 = 0
-    for e in entries {
-        if e.kind is .File && e.name.ends_with(".png") {
-            mut_count = mut_count + 1
-            files.push(path_join(tmp, e.name.clone()))
+    let _ = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return .Failed { msg: "pdftoppm could not run for ${base_name(path)}" },
+        std.sys.Nonzero { .. } => return .Failed { msg: "pdftoppm failed on ${base_name(path)}" },
+    }
+    let entries = std.sys.Fs.list(tmp) catch {
+        std.sys.IoError { .. } => return .Failed { msg: "cannot list OCR temp dir" },
+    }
+    let files = Map.new<u64, str>()
+    for entry in entries {
+        let name = entry.name
+        if entry.kind is .File && name.starts_with("page-") && name.ends_with(".png") {
+            let page = std.num.parse_u64(name[5..name.len() - 4]) ?? 0
+            if page == 0 || files.contains(page) { return .Failed { msg: "invalid rasterized page name" } }
+            files.insert(page, path_join(tmp, name))
         }
     }
-    if mut_count == 0 {
-        cleanup_dir(tmp)
-        return Attempt.Failed { msg: "pdftoppm produced no pages for ${base_name(path)}" }
-    }
+    let mut_count = files.len()
+    if mut_count == 0 { return .Failed { msg: "pdftoppm produced no pages for ${base_name(path)}" } }
     let pages = Vec.new<str>()
     let warnings = Vec.new<str>()
     let has_real = false
-    let idx: u64 = 1
-    while idx <= mut_count {
-        let img = match pdf_ocr_image_name(files.view_of(), prefix, idx) {
-            .Some(f) => f,
-            .None => { idx = idx + 1; continue },
-        }
+    for idx in 1..=mut_count {
+        let .Some(img) = files.lookup(idx) else { return .Failed { msg: "missing rasterized page $idx" } }
         let text = match ocr_image(img) {
             .Some(t) => trim_ws(t),
-            .None => { warnings.push("page $idx: OCR failed".clone()); "".clone() },
+            .None => { warnings.push("page $idx: OCR failed".clone()); "" },
         }
         let pn = idx
         if text.is_empty() {
             pages.push("## Page $pn\n\n_(No text detected on this page)_".clone())
         } else {
             has_real = true
-            pages.push("## Page $pn\n\n$text")
+            pages.push("## Page $pn\n\n${markdown_text(text)}")
         }
-        idx = idx + 1
     }
-    cleanup_dir(tmp)
     if !has_real {
         return Attempt.Failed { msg: "OCR produced no text for ${base_name(path)} — the PDF may be encrypted or contain only blank/diagram pages." }
     }
     let md = std.text.join(pages, "\n\n")
     let out = "$md\n"
-    Attempt.Ok { e: Extracted { markdown: out.clone(), engine: "pdf_ocr".clone(), pages: Option.Some(mut_count), word_count: word_count(out), warnings: warnings, extra: Vec.new<(str, str)>() } }
-}
-
-fn cleanup_dir(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => () }
+    Attempt.Ok { e: Extracted { markdown: out.clone(), engine: "pdf_ocr", pages: Option.Some(mut_count), word_count: word_count(out), warnings: warnings, extra: Vec.new<(str, str)>() } }
 }

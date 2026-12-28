@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Suggest a new format, extractor, or improvement
+description: Suggest a new format, extractor, or improvement
 title: "[FEATURE] "
 labels: enhancement
 body:

@@ -3,7 +3,7 @@ namespace cam
 // Core types and pure text/path helpers for the Blood rewrite of
 // convert-anything-md. No I/O lives here.
 
-pub const VERSION: str = "2.0.0"
+pub const VERSION: str = "2.2.0-dev"
 pub const TOOL: str = "convert-anything-md"
 
 @derive(Copy, Eq, Show)
@@ -68,9 +68,10 @@ pub enum Attempt {
 }
 
 // Per-file outcome reported by the CLI.
+@derive(std.Json)
 pub struct Outcome {
     source: str,
-    kind: FileKind,
+    kind: str,
     ok: bool,
     output: Option<str>,
     engine: str,
@@ -85,7 +86,7 @@ pub struct Outcome {
 pub fn failed_outcome(source: str, kind: FileKind, error: str) -> Outcome {
     Outcome {
         source: source.clone(),
-        kind: kind,
+        kind: kind_name(kind),
         ok: false,
         output: Option.None,
         engine: "",
@@ -168,16 +169,9 @@ pub fn collapse_ws(s: str) -> str {
 pub fn word_count(s: str) -> u64 {
     let n: u64 = 0
     let inword = false
-    let i: u64 = 0
-    while i < s.len() {
-        let c = s.byte(i)
-        if is_ws(c) {
-            inword = false
-        } else if !inword {
-            inword = true
-            n = n + 1
-        }
-        i = i + 1
+    for c in s.chars() {
+        if std.text.is_whitespace(c) { inword = false }
+        else if !inword { inword = true; n += 1 }
     }
     n
 }
@@ -255,8 +249,8 @@ pub fn safe_stem(p: str) -> str {
     let s1 = replaced.to_str() ?? ""
     let collapsed = collapse_ws(s1)
     let trimmed = trim_dots_spaces(collapsed)
-    let final = if trimmed.is_empty() { "converted".clone() } else { trimmed }
-    if final.len() > 200 { return final[0..200].clone() }
+    let final = if trimmed.is_empty() { "converted" } else { trimmed }
+    if final.len() > 200 { return final[0..final.floor_char_boundary(200)].clone() }
     final
 }
 
@@ -315,27 +309,9 @@ pub fn normalize_path(p: str) -> str {
 
 // ---- hashing / formatting --------------------------------------------------
 
-pub fn hex_lower(bytes: [u8]) -> str {
-    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
-    for i in 0..bytes.len() {
-        let b = bytes[i]
-        out.push_byte(hex_digit(b >> 4))
-        out.push_byte(hex_digit(b & 15))
-    }
-    out.to_str() ?? ""
-}
-
-pub fn hex_digit(v: u8) -> u8 {
-    if v < 10 { 48 + v } else { 87 + v }
-}
-
+// A source fingerprint for provenance, never used for authentication.
 pub fn sha256_hex(data: [u8]) -> str {
-    let d = std.crypto.sha256(data)
-    hex_lower(d)
-}
-
-pub fn push_u64(mut out: str, n: u64) {
-    std.text.push_u64(mut out, n)
+    std.enc.hex_32(std.crypto.sha256(data))
 }
 
 // ---- timestamp -------------------------------------------------------------
@@ -373,6 +349,10 @@ pub fn yaml_needs_quotes(s: str) -> bool {
     if s.is_empty() { return true }
     if is_ws(s.byte(0)) || is_ws(s.byte(s.len() - 1)) { return true }
     let first = s.byte(0)
+    if s.ends_with(":") || (first >= 48 && first <= 57) || first == 43 || first == 46 { return true }
+    for ch in s.chars() {
+        if (ch >= 127 && ch <= 159) || ch == 0x2028 || ch == 0x2029 || ch == 0xfeff { return true }
+    }
     if first == 34 || first == 39 || first == 35 || first == 38 || first == 42 || first == 33 || first == 124 || first == 62 || first == 37 || first == 64 || first == 96 || first == 45 || first == 63 || first == 58 || first == 91 || first == 93 || first == 123 || first == 125 || first == 44 { return true }
     let lower = ascii_lower(s)
     if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" || lower == "~" { return true }
@@ -390,12 +370,7 @@ pub fn yaml_needs_quotes(s: str) -> bool {
 pub fn yaml_scalar(s: str) -> str {
     if !yaml_needs_quotes(s) { return s.clone() }
     let out = std.bytes.Bytes.new()
-    out.push_byte(34)
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == 34 { out.push_str("\\\"") } else if c == 92 { out.push_str("\\\\") } else if c == 10 { out.push_str("\\n") } else if c == 13 { out.push_str("\\r") } else if c == 9 { out.push_str("\\t") } else { out.push_byte(c) }
-    }
-    out.push_byte(34)
+    std.json.push_str_with(mut out, s, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
     out.to_str() ?? ""
 }
 
@@ -416,7 +391,6 @@ pub fn push_yaml_list(mut out: str, key: str, items: [str]) {
 
 pub fn build_frontmatter(
     source: str,
-    source_name: str,
     sha_hex: str,
     engine: str,
     chain: [str],
@@ -428,7 +402,7 @@ pub fn build_frontmatter(
 ) -> str needs { std.sys.Clock } {
     let out = "---\n"
     push_yaml_key(mut out, "source", source)
-    push_yaml_key(mut out, "source_name", source_name)
+    push_yaml_key(mut out, "source_name", base_name(source))
     push_yaml_key(mut out, "source_sha256", sha_hex)
     push_yaml_key(mut out, "converted_at", now_iso_local())
     push_yaml_key(mut out, "converter", "$TOOL@$VERSION")
