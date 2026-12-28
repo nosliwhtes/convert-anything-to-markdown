@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a bug in document conversion
+description: Report a bug in document conversion
 title: "[BUG] "
 labels: bug
 body:
@@ -29,7 +29,7 @@ body:
     attributes:
       label: Engine used
       description: From the JSON "engine" field
-      placeholder: e.g. anydoc, docling, markitdown
+      placeholder: e.g. pdf, docx, html, csv
   - type: input
     id: os
     attributes:
@@ -38,10 +38,10 @@ body:
     validations:
       required: true
   - type: input
-    id: python
+    id: converter
     attributes:
-      label: Python version
-      placeholder: e.g. 3.12.4
+      label: Converter version (cam --version)
+      placeholder: e.g. 2.2.0
     validations:
       required: true
   - type: textarea

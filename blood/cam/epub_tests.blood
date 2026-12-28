@@ -1,0 +1,81 @@
+namespace cam
+
+priv fn sample_book(package_xml: str) -> Attempt fails { zip.Error } {
+    let entries: Vec<(str, str)> = [
+        ("META-INF/container.xml", "<container><rootfiles><rootfile full-path='OPS/info/book.opf'/></rootfiles></container>"),
+        ("OPS/info/book.opf", package_xml.clone()),
+        ("OPS/text/Tea 茶.xhtml", "<html><head><title>ignored</title></head><body><h1>Tea</h1><p>Steep.</p></body></html>"),
+        ("OPS/info/second", "<h1>Second</h1>"),
+        ("OPS/cover.jpg", "not a chapter"),
+    ]
+    let data = zip_of(entries.view_of())?
+    extract_epub("book.epub", data.view_of())
+}
+
+test "epub decodes local manifest URIs and filters non-document spine entries" {
+    let book = sample_book(r#"<package>
+        <metadata><dc:title><![CDATA[Tea & Time]]></dc:title><dc:creator>A &amp; B</dc:creator></metadata>
+        <manifest>
+            <item id="x" href="../text/Tea%20%E8%8C%B6.xhtml#part" media-type="application/xhtml+xml"/>
+            <item id="img" href="/OPS/cover.jpg" media-type="image/jpeg"/>
+            <item id="y" href="./second" media-type="application/xhtml+xml"/>
+        </manifest>
+        <spine><itemref idref="y"/><itemref idref="img"/><itemref idref="x"/></spine>
+    </package>"#)?
+    match book {
+        .Ok { e } => {
+            assert e.markdown == "# Tea & Time\n\n_by A & B_\n\n## Second\n\n## Tea\n\nSteep.\n"
+            assert e.pages == .Some(2)
+            assert e.warnings.len() == 1
+            assert e.warnings[0].contains("img")
+        },
+        _ => assert false,
+    }
+}
+
+test "epub falls back in manifest order for a broken spine" {
+    let book = sample_book(r#"<package><manifest>
+        <item id="z" href="../text/Tea%20茶.xhtml?x=1"/>
+        <item id="a" href="second" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="missing"/></spine></package>"#)?
+    match book {
+        .Ok { e } => {
+            assert e.markdown == "# book\n\n## Tea\n\nSteep.\n\n## Second\n"
+            assert e.pages == .Some(2)
+            assert e.warnings.len() == 2
+            assert e.warnings[1].contains("manifest order")
+        },
+        _ => assert false,
+    }
+}
+
+test "epub rejects incomplete package XML even with an earlier readable item" {
+    let book = sample_book("<package><manifest><item id='ok' href='second' media-type='application/xhtml+xml'/></manifest><spine><itemref idref='ok'/>")?
+    match book {
+        .Failed { msg } => assert msg.contains("book.opf"),
+        _ => assert false,
+    }
+}
+
+test "epub does not render arbitrary binary entries or paths outside the archive" {
+    let book = sample_book(r#"<package><manifest>
+        <item id="img" href="../cover.jpg" media-type="image/jpeg"/>
+        <item id="bad" href="/%2e%2e/OPS/text/Tea%20茶.xhtml"/>
+        <item id="remote" href="https://example.org/body.xhtml"/>
+        </manifest><spine><itemref idref="img"/><itemref idref="bad"/><itemref idref="remote"/></spine></package>"#)?
+    assert !attempt_is_ok(book)
+}
+
+test "epub repeated references do not inflate or render a member twice" {
+    let book = sample_book(r#"<package><manifest>
+        <item id="a" href="second" media-type="application/xhtml+xml"/>
+        <item id="b" href="./second#next" media-type="application/xhtml+xml"/>
+        </manifest><spine><itemref idref="a"/><itemref idref="a"/><itemref idref="b"/></spine></package>"#)?
+    match book {
+        .Ok { e } => {
+            assert e.pages == .Some(1)
+            assert e.markdown == "# book\n\n## Second\n"
+        },
+        _ => assert false,
+    }
+}

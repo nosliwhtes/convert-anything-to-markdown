@@ -1,132 +1,136 @@
 namespace cam
 
-// Markdown table rendering shared by the CSV, Office and HTML engines, plus
-// the CSV/TSV extractor built on the pure-Blood `csv` package.
-
-pub fn escape_table_cell(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == 124 {
-            out.push_str("\\|")
-        } else if c == 10 || c == 13 {
-            out.push_byte(32)
-        } else {
-            out.push_byte(c)
-        }
-    }
-    out.to_str() ?? ""
+// Render literal table data, preserving a backslash next to a pipe and never
+// allowing a raw line ending or an HTML tag to break out of the cell.
+priv fn escape_table_cell(s: str, literal: bool) -> str {
+    if s.is_empty() { return "" }
+    let text = if literal { markdown_text(s) } else { s.clone() }
+    if text.contains("\r") { text = text.replace("\r\n", "\n").replace("\r", "\n") }
+    if text.contains("\n") { text = text.replace("\n", " ") }
+    if text.contains("|") { text = text.replace("|", "\\|") }
+    text
 }
 
 pub fn render_table(rows: Vec<Vec<str>>) -> str {
-    if rows.len() == 0 { return "" }
-    let width: u64 = 0
-    for row in rows {
-        if row.len() > width { width = row.len() }
-    }
-    if width == 0 {
-        // Every row empty: render a one-column empty table body-less header.
-        return "|  |\n| --- |"
-    }
-    let out = std.bytes.Bytes.with_capacity(rows.len() * 32)
-    let r: u64 = 0
-    while r < rows.len() {
-        out.push_str("|")
-        let c: u64 = 0
-        while c < width {
-            let cell = if c < rows[r].len() { rows[r][c].clone() } else { "".clone() }
-            out.push_str(" ")
-            out.push_str(escape_table_cell(cell))
-            out.push_str(" |")
-            c = c + 1
-        }
-        if r == 0 {
-            out.push_str("\n|")
-            let k: u64 = 0
-            while k < width {
-                out.push_str(" --- |")
-                k = k + 1
-            }
-        }
-        if r + 1 < rows.len() { out.push_str("\n") }
-        r = r + 1
-    }
-    out.to_str() ?? ""
+    format_table(rows, true)
 }
 
-// ---- CSV / TSV -------------------------------------------------------------
+// HTML has already escaped its text and generated links and inline markup.
+// In that case only protect the table delimiters and line boundaries.
+pub fn render_markdown_table(rows: Vec<Vec<str>>) -> str {
+    format_table(rows, false)
+}
 
-pub fn csv_parse(data: [u8], delim: u8) -> Option<Vec<Vec<str>>> {
-    let opts = csv.Options { delimiter: delim }
-    let cur = csv.Cursor.new(csv.bom_len(data), 1)
-    let rec = csv.OwnedRecord.new()
-    let rows = Vec.new<Vec<str>>()
-    let more = true
-    while more {
-        let row_opt = try { csv.Cursor.next_record(mut cur, data, opts, mut rec)? } catch { _ => return Option.None }
-        if row_opt is .None {
-            more = false
-            continue
-        }
-        if rec.len() == 0 { continue }
-        let row = Vec.new<str>()
-        let i: u64 = 0
-        while i < rec.len() {
-            let s = std.text.from_utf8_lossy(rec.field(i))
-            row.push(collapse_ws(s))
-            i = i + 1
-        }
-        rows.push(row)
+priv fn format_table(rows: Vec<Vec<str>>, literal: bool) -> str {
+    let width: u64 = 1
+    for row in rows { width = std.num.max(width, row.len()) }
+    let table = TableWriter { width, height: rows.len(), literal }
+    for row in rows { table.add(row) }
+    table.out.to_str() ?? ""
+}
+
+priv struct TableWriter {
+    width: u64,
+    height: u64,
+    literal: bool,
+    index: u64 = 0,
+    out: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn TableWriter.add(mut t: TableWriter, row: [str]) {
+    // A single wide row in a long input can make explicit rectangular padding
+    // quadratic. GFM fills missing trailing data cells. The header and separator
+    // must still span the widest row or the renderer would drop columns.
+    let pad = t.width <= 1_000_000 / std.num.max(1, t.height)
+    if t.index > 0 { t.out.push_byte(10) }
+    t.out.push_byte(124)
+    let columns = if pad || t.index == 0 { t.width } else { std.num.max(1, row.len()) }
+    for c in 0..columns {
+        t.out.push_byte(32)
+        if c < row.len() { t.out.push_str(escape_table_cell(row[c], t.literal)) }
+        t.out.push_str(" |")
     }
-    Option.Some(rows)
+    if t.index == 0 {
+        t.out.push_str("\n|")
+        for _ in 0..t.width { t.out.push_str(" --- |") }
+    }
+    t.index += 1
+}
+
+// Probe each dialect using logical records without allocating the decoded cells.
+// Strict quotes keep semicolons and pipes inside quoted fields out of the vote.
+priv fn csv_shape(data: [u8], opts: csv.Options) -> (u64, u64) fails { csv.Error } {
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let sink = csv.NoopSink {}
+    let count: u64 = 0
+    let width: u64 = 0
+    loop {
+        let at = cur.at
+        let .Some(row) = cur.scan_row(data, opts, mut sink)? else { break }
+        if data[at] == 10 || data[at] == 13 { continue }
+        if opts.strict_quotes && (row.fields < 2 || (count > 0 && row.fields != width)) { return (0, 0) }
+        width = std.num.max(width, row.fields)
+        count += 1
+    }
+    (count, width)
 }
 
 pub fn csv_guess_delimiter(data: [u8]) -> u8 {
-    let has_quote = false
-    for i in 0..data.len() {
-        if data[i] == 34 { has_quote = true; break }
-    }
-    let _ = has_quote
-    for cand in [59u8, 9, 124, 44] {
-        let parsed = csv_parse(data, cand)
-        if parsed is .Some(rows) {
-            if rows.len() < 2 { continue }
-            let width = rows[0].len()
-            if width <= 1 { continue }
-            let same = true
-            for row in rows {
-                if row.len() != width { same = false }
-            }
-            if same { return cand }
-        }
+    // Preserve the oracle's priority for ambiguous unquoted data.
+    for cand in [59u8, 9, 124] {
+        let (count, _) = csv_shape(data, csv.Options { delimiter: cand, strict_quotes: true }) ?? (0, 0)
+        if count >= 2 { return cand }
     }
     44
 }
 
+priv fn csv_row(data: [u8], opts: csv.Options, mut cur: csv.Cursor, mut rec: csv.OwnedRecord) -> Option<Vec<str>> fails { csv.Error } {
+    loop {
+        let at = cur.at
+        if cur.next_record(data, opts, mut rec)? is .None { return .None }
+        if data[at] == 10 || data[at] == 13 { continue }
+        let row: Vec<str> = []
+        for i in 0..rec.len() {
+            row.push(trim_ws(std.text.from_utf8_lossy(rec.field(i))))
+        }
+        return .Some(row)
+    }
+}
+
+priv fn csv_parse(data: [u8], delim: u8) -> Option<Vec<Vec<str>>> {
+    let opts = csv.Options { delimiter: delim }
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let rows: Vec<Vec<str>> = []
+    while (csv_row(data, opts, mut cur, mut rec) ?? return .None) is .Some(row) { rows.push(row) }
+    .Some(rows)
+}
+
+// Determine the GFM header width first, then discard each row as soon as it
+// has been rendered. A CSV containing mostly empty fields can otherwise take
+// dozens of times the size of the source just to hold per-cell strings.
+priv fn render_csv(data: [u8], delim: u8) -> (str, u64) fails { csv.Error } {
+    let opts = csv.Options { delimiter: delim }
+    let (height, width) = csv_shape(data, opts)?
+    let table = TableWriter { width, height, literal: true }
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    while csv_row(data, opts, mut cur, mut rec)? is .Some(row) { table.add(row) }
+    if height > 0 { table.out.push_byte(10) }
+    (table.out.to_str() ?? "", height)
+}
+
 pub fn extract_csv(path: str, data: [u8]) -> Attempt {
-    let ext = ext_lower(path)
-    let mut_delim: u8 = 44
-    if ext == ".tsv" { mut_delim = 9 }
-    let delim = if mut_delim == 44 && data.len() > 0 { csv_guess_delimiter(data) } else { mut_delim }
-    let parsed = csv_parse(data, delim)
-    let rows = match parsed {
-        .Some(r) => r,
-        .None => return Attempt.Failed { msg: "csv parse failed on $path" },
+    let warnings: Vec<str> = []
+    let text = decode_text(data, mut warnings)
+    let delim = if ext_lower(path) == ".tsv" { 9u8 } else { csv_guess_delimiter(text) }
+    let (md, nrows) = render_csv(text, delim) catch {
+        csv.Error.UnclosedQuote { line, .. } => return .Failed { msg: "Unclosed quote on CSV line $line" },
+        csv.Error.BareQuote { line, .. } | csv.Error.TrailingAfterQuote { line, .. } => return .Failed { msg: "Invalid quoting on CSV line $line" },
+        csv.Error.FieldTooLarge { line, .. } => return .Failed { msg: "Field too large on CSV line $line" },
+        csv.Error.TooManyFields { line, .. } => return .Failed { msg: "Too many fields on CSV line $line" },
     }
-    let nrows = rows.len()
-    let md = if nrows > 0 {
-        let t = render_table(rows)
-        "$t\n"
-    } else {
-        let stem = file_stem(path)
-        "# $stem\n\n_(empty file)_\n"
-    }
-    let extra = Vec.new<(str, str)>()
-    let nr = std.bytes.Bytes.new()
-    nr.push_u64(nrows)
-    extra.push(("rows".clone(), nr.to_str() ?? "0"))
-    let ds = std.bytes.Bytes.new()
-    ds.push_byte(delim)
-    extra.push(("delimiter".clone(), ds.to_str() ?? ","))
-    Attempt.Ok { e: Extracted { markdown: md, engine: "csv".clone(), pages: Option.None, word_count: word_count(md), warnings: Vec.new<str>(), extra: extra } }
+    if nrows == 0 { md = "# ${markdown_text(collapse_ws(file_stem(path)))}\n\n_(empty file)_\n" }
+    let extra: Vec<(str, str)> = [("rows", "$nrows"), ("delimiter", std.text.from_scalar(delim.to_u32()))]
+    .Ok { e: Extracted { markdown: md, engine: "csv", pages: .None, word_count: word_count(md), warnings, extra } }
 }

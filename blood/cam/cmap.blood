@@ -1,0 +1,373 @@
+namespace cam
+
+// A supplementary reader for PDF fonts with explicit ToUnicode mappings.
+// Parse only the string and operand syntax needed by CMaps and text objects.
+// Never treat arbitrary bytes from an embedded font or image as document text.
+priv struct PdfToken {
+    op: str = "",
+    bytes: Vec<u8> = [],
+}
+
+priv fn pdf_space(c: u8) -> bool { c == 0 || is_ws(c) }
+
+priv fn read_literal(src: [u8], mut pos: u64) -> Vec<u8> fails { pdf.Error } {
+    let depth: u64 = 1
+    let bytes: Vec<u8> = []
+    while pos < src.len() {
+        let c = src[pos]
+        pos += 1
+        if c == '(' { depth += 1 }
+        if c == ')' {
+            depth -= 1
+            if depth == 0 { return bytes }
+        }
+        if c == '\\' {
+            if pos == src.len() { break }
+            c = src[pos]
+            pos += 1
+            if c == '\n' { continue }
+            if c == '\r' {
+                if pos < src.len() && src[pos] == '\n' { pos += 1 }
+                continue
+            }
+            if c >= '0' && c <= '7' {
+                let oct = (c - '0').to_u64()
+                for _ in 0..2 {
+                    if pos >= src.len() || src[pos] < '0' || src[pos] > '7' { break }
+                    oct = oct * 8 + (src[pos] - '0').to_u64()
+                    pos += 1
+                }
+                c = (oct & 255).to_u8()
+            } else {
+                c = match c { 'n' => 10, 't' => 9, 'r' => 13, 'b' => 8, 'f' => 12, _ => c }
+            }
+        }
+        bytes.push(c)
+    }
+    fail .UnexpectedEof { at: pos }
+}
+
+priv fn pdf_token(src: [u8], mut pos: u64) -> PdfToken fails { pdf.Error } {
+    while pos < src.len() {
+        let start = pos
+        let c = src[pos]
+        pos += 1
+        if pdf_space(c) { continue }
+        if c == '%' {
+            while pos < src.len() && src[pos] != '\n' && src[pos] != '\r' { pos += 1 }
+            continue
+        }
+        if c == '(' { return PdfToken { bytes: read_literal(src, mut pos)? } }
+        if (c == '<' || c == '>') && pos < src.len() && src[pos] == c {
+            pos += 1
+        } else if c == '<' {
+            let bytes: Vec<u8> = []
+            let high: Option<u8> = .None
+            while pos < src.len() {
+                let b = src[pos]
+                pos += 1
+                if b == '>' {
+                    if high is .Some(h) { bytes.push(h << 4) }
+                    return PdfToken { bytes: bytes }
+                }
+                if pdf_space(b) { continue }
+                let .Some(v) = std.enc.hex_nibble(b) else { fail .Syntax { at: pos, msg: "bad hex string" } }
+                if high is .Some(h) { bytes.push((h << 4) | v); high = .None }
+                else { high = .Some(v) }
+            }
+            fail .UnexpectedEof { at: pos }
+        } else if c != '[' && c != ']' && c != '>' && c != ')' {
+            while pos < src.len() {
+                let b = src[pos]
+                if pdf_space(b) || b == '%' || b == '/' || b == '(' || b == ')' || b == '[' || b == ']' || b == '<' || b == '>' { break }
+                pos += 1
+            }
+        }
+        if pos - start > 1024 { fail .LimitExceeded { what: "PDF token length" } }
+        return PdfToken { op: std.text.from_utf8_lossy(src[start..pos]) }
+    }
+    PdfToken { op: "EOF" }
+}
+
+priv struct UnicodeMap {
+    width: u64 = 0,
+    glyphs: Map<u64, str>,
+}
+
+priv fn cmap_code(bytes: [u8], mut width: u64) -> u64 fails { pdf.Error } {
+    if width == 0 { width = bytes.len() }
+    if width == 0 || width > 4 || bytes.len() != width {
+        fail .Unsupported { what: "variable or invalid CMap code width" }
+    }
+    let n: u64 = 0
+    for b in bytes { n = (n << 8) | b.to_u64() }
+    n
+}
+
+priv fn cmap_text(bytes: [u8], offset: u64) -> str fails { pdf.Error } {
+    if bytes.is_empty() || bytes.len() % 2 != 0 || bytes.len() > 128 {
+        fail .Unsupported { what: "invalid ToUnicode destination" }
+    }
+    let units: Vec<u16> = []
+    for i in 0..bytes.len() / 2 {
+        let u = std.bytes.load_u16_be(bytes, 2 * i).to_u64()
+        if i + 1 == bytes.len() / 2 {
+            if offset > 65535 - u { fail .Unsupported { what: "ToUnicode range overflow" } }
+            u += offset
+        }
+        units.push(u.to_u16())
+    }
+    std.utf16.utf16_to_utf8_strict(units) catch {
+        std.Malformed { .. } => fail .Unsupported { what: "invalid UTF-16 in ToUnicode" },
+    }
+}
+
+// A document-wide budget also bounds a large number of small, dense ranges.
+priv fn read_cmap(data: [u8], mut remaining: u64) -> UnicodeMap fails { pdf.Error } {
+    let pos: u64 = 0
+    let map = UnicodeMap { glyphs: Map.new() }
+    loop {
+        let op = pdf_token(data, mut pos)?.op
+        if op == "EOF" { break }
+        if op == "usecmap" { fail .Unsupported { what: "inherited ToUnicode map" } }
+        let range = op == "beginbfrange"
+        if !range && op != "beginbfchar" { continue }
+        let end = if range { "endbfrange" } else { "endbfchar" }
+        loop {
+            let tok = pdf_token(data, mut pos)?
+            if tok.op == end { break }
+            let lo = cmap_code(tok.bytes, mut map.width)?
+            let hi = if range { cmap_code(pdf_token(data, mut pos)?.bytes, mut map.width)? } else { lo }
+            if hi < lo || hi - lo >= remaining { fail .LimitExceeded { what: "ToUnicode mapping count" } }
+            remaining -= hi - lo + 1
+            let dest = pdf_token(data, mut pos)?
+            let array = range && dest.op == "["
+            for n in lo..=hi {
+                let value = if array { cmap_text(pdf_token(data, mut pos)?.bytes, 0)? }
+                    else { cmap_text(dest.bytes, n - lo)? }
+                map.glyphs.insert(n, value)
+            }
+            if array && pdf_token(data, mut pos)?.op != "]" {
+                fail .Syntax { at: pos, msg: "incorrect ToUnicode array length" }
+            }
+        }
+    }
+    if map.width == 0 { fail .Unsupported { what: "empty ToUnicode map" } }
+    map
+}
+
+priv fn decode_glyphs(font: UnicodeMap, bytes: [u8], mut out: str) fails { pdf.Error } {
+    if font.width == 0 {
+        for b in bytes {
+            if b > 127 { fail .Unsupported { what: "unmapped non-ASCII PDF font" } }
+        }
+        out.push(std.text.from_utf8_lossy(bytes))
+        return
+    }
+    if bytes.len() % font.width != 0 { fail .Unsupported { what: "truncated glyph" } }
+    let width = font.width
+    for i in 0..bytes.len() / width {
+        let n = cmap_code(bytes[i * width..(i + 1) * width], mut width)?
+        let .Some(text) = font.glyphs.get_view(n) else { fail .Unsupported { what: "unmapped glyph in ToUnicode" } }
+        if out.len() + text.len() > 32 * 1024 * 1024 { fail .LimitExceeded { what: "mapped PDF text" } }
+        out.push(text)
+    }
+}
+
+@derive(Copy)
+priv struct PdfBudget {
+    bytes: u64 = 67_108_864,
+    mappings: u64 = 262_144,
+    lookups: u64 = 4_194_304,
+}
+
+priv fn stream_bytes(data: [u8], doc: pdf.Doc, id: pdf.ObjId, mut budget: PdfBudget) -> Vec<u8> fails { pdf.Error } {
+    let .Stream { dict, data_src: .Main, data_start, data_len } = pdf.arena_get(doc.arena, id)
+        else { fail .Unsupported { what: "expected a PDF stream" } }
+    if data_start > data.len() || data_len > data.len() - data_start {
+        fail .UnexpectedEof { at: data_start }
+    }
+    let raw = data[data_start..data_start + data_len]
+    let decoded = pdf.decode_stream_with_dict(data, doc.arena, doc.objstm_pool.view_of(), dict, raw, budget.bytes)?
+    if decoded.len() > budget.bytes { fail .LimitExceeded { what: "PDF stream bytes" } }
+    budget.bytes -= decoded.len()
+    decoded
+}
+
+priv fn pdf_field(data: [u8], mut doc: pdf.Doc, dict: pdf.ObjId, name: str, mut budget: PdfBudget) -> Option<pdf.ObjId> fails { pdf.Error } {
+    let .Dict { len, .. } = pdf.arena_get(doc.arena, dict) else { return .None }
+    if len.to_u64() >= budget.lookups { fail .LimitExceeded { what: "PDF dictionary lookups" } }
+    budget.lookups -= len.to_u64() + 1
+    let .Some(id) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), dict, name) else { return .None }
+    .Some(pdf.resolve_obj(data, mut doc, id)?)
+}
+
+// PDF simple fonts can specify a single-byte base encoding instead of a CMap.
+// MacRoman's high half is indexed by byte value minus 128.
+priv fn simple_font(mac: bool) -> UnicodeMap {
+    let high = "ÄÅÇÉÑÖÜáàâäãåçéèêëíìîïñóòôöõúùûü†°¢£§•¶ß®©™´¨≠ÆØ∞±≤≥¥µ∂∑∏π∫ªºΩæø¿¡¬√ƒ≈∆«»…\u{a0}ÀÃÕŒœ–—“”‘’÷◊ÿŸ⁄€‹›ﬁﬂ‡·‚„‰ÂÊÁËÈÍÎÏÌÓÔ\u{f8ff}ÒÚÛÙıˆ˜¯˘˙˚¸˝˛ˇ"
+    let map = UnicodeMap { width: 1, glyphs: Map.new() }
+    let offset: u64 = 0
+    for code in 0..256 {
+        if code >= 128 && mac {
+            let ch = std.text.decode_char(high, offset)
+            offset += ch.len
+            map.glyphs.insert(code, std.text.from_scalar(ch.c))
+        } else {
+            map.glyphs.insert(code, std.text.from_windows_1252([code.to_u8()]))
+        }
+    }
+    map
+}
+
+priv fn page_font(data: [u8], mut doc: pdf.Doc, fonts: pdf.ObjId, name: str,
+    mut maps: Map<pdf.ObjId, UnicodeMap>, mut budget: PdfBudget) -> pdf.ObjId fails { pdf.Error } {
+    let .Some(id) = pdf_field(data, mut doc, fonts, name, mut budget)?
+        else { fail .Unsupported { what: "missing PDF font resource" } }
+    if maps.contains(id) { return id }
+    if maps.len() >= 4096 { fail .LimitExceeded { what: "PDF font count" } }
+    let map = if pdf_field(data, mut doc, id, "ToUnicode", mut budget)? is .Some(cmap) {
+        let raw = stream_bytes(data, doc, cmap, mut budget)?
+        read_cmap(raw, mut budget.mappings)?
+    } else {
+        let .Some(subtype) = pdf_field(data, mut doc, id, "Subtype", mut budget)?
+            else { fail .Unsupported { what: "missing font subtype" } }
+        if !pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), subtype, "Type1") &&
+           !pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), subtype, "TrueType") {
+            fail .Unsupported { what: "font without ToUnicode mapping" }
+        }
+        let fallback = UnicodeMap { glyphs: Map.new() }
+        if pdf_field(data, mut doc, id, "Encoding", mut budget)? is .Some(enc) {
+            if pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), enc, "MacRomanEncoding") {
+                fallback = simple_font(true)
+            } else if pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), enc, "WinAnsiEncoding") {
+                fallback = simple_font(false)
+            } else if !pdf.obj_is_name(data, doc.arena, doc.objstm_pool.view_of(), enc, "StandardEncoding") {
+                fail .Unsupported { what: "custom encoding without ToUnicode mapping" }
+            }
+        }
+        fallback
+    }
+    maps.insert(id, map)
+    id
+}
+
+priv fn resource_name(token: str) -> str fails { pdf.Error } {
+    let name = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < token.len() {
+        let b = token.byte(i)
+        if b == '#' {
+            if i + 2 >= token.len() { fail .Syntax { at: i, msg: "truncated PDF resource name" } }
+            let .Some(hi) = std.enc.hex_nibble(token.byte(i + 1)) else { fail .Syntax { at: i, msg: "bad PDF name escape" } }
+            let .Some(lo) = std.enc.hex_nibble(token.byte(i + 2)) else { fail .Syntax { at: i, msg: "bad PDF name escape" } }
+            name.push_byte((hi << 4) | lo)
+            i += 3
+        } else { name.push_byte(b); i += 1 }
+    }
+    name.to_str() catch {
+        std.Malformed { .. } => fail .Unsupported { what: "non-UTF-8 PDF resource name" },
+    }
+}
+
+priv fn line_break(mut text: str) {
+    if !text.is_empty() && !text.ends_with("\n") { text.push("\n") }
+}
+
+// Decode only explicit text-showing operands. Keep the font between BT/ET
+// pairs, honor saved graphics states, and never guess unknown character codes.
+priv fn mapped_page(data: [u8], mut doc: pdf.Doc, fonts: pdf.ObjId, stream: [u8],
+    mut maps: Map<pdf.ObjId, UnicodeMap>, mut budget: PdfBudget, mut out: str) fails { pdf.Error } {
+    let pos: u64 = 0
+    let active = false
+    let font: Option<pdf.ObjId> = .None
+    let stack: Vec<Option<pdf.ObjId>> = []
+    let name = ""
+    let text = ""
+    let number: f64 = 0.0
+    let baseline: Option<f64> = .None
+    let array = false
+    let dict_depth: u64 = 0
+    while pos < stream.len() {
+        let token = pdf_token(stream, mut pos)?
+        let op = token.op
+        if op == "EOF" { break }
+        if op == "<<" { dict_depth += 1; continue }
+        if op == ">>" {
+            if dict_depth == 0 { fail .Syntax { at: pos, msg: "unexpected PDF dictionary end" } }
+            dict_depth -= 1
+            continue
+        }
+        if dict_depth > 0 { continue }
+        if op == "BI" { fail .Unsupported { what: "inline image in mapped PDF content" } }
+        if op == "q" {
+            if stack.len() >= 256 { fail .DepthLimitExceeded }
+            stack.push(font)
+        }
+        if op == "Q" { font = stack.pop() ?? .None }
+        if op == "BT" { active = true; continue }
+        if op == "ET" { active = false; text.clear(); line_break(mut out); continue }
+        if op.starts_with("/") { name = resource_name(op)?; continue }
+        if op == "Tf" {
+            font = .Some(page_font(data, mut doc, fonts, name, mut maps, mut budget)?)
+            continue
+        }
+        if !active { continue }
+        if op == "[" { array = true; text.clear(); continue }
+        if op == "]" { array = false; continue }
+        if op.is_empty() {
+            let .Some(id) = font else { fail .Unsupported { what: "missing active PDF font" } }
+            let .Some(map) = maps.get_view(id) else { fail .Unsupported { what: "missing PDF character map" } }
+            decode_glyphs(map, token.bytes, mut text)?
+            continue
+        }
+        let first = op.byte(0)
+        if first == '-' || first == '+' || first == '.' || (first >= '0' && first <= '9') {
+            number = std.num.parse_f64(op) ?? 0.0
+            if array && number <= -200.0 && !text.is_empty() && !text.ends_with(" ") { text.push(" ") }
+            continue
+        }
+        if op == "Tm" {
+            if baseline is .Some(y) { if number != y { line_break(mut out) } }
+            baseline = .Some(number)
+        }
+        if op == "T*" || op == "'" || op == "\"" || ((op == "Td" || op == "TD") && number != 0.0) {
+            line_break(mut out)
+        }
+        if op == "Tj" || op == "TJ" || op == "'" || op == "\"" {
+            if out.len() + text.len() > 32 * 1024 * 1024 { fail .LimitExceeded { what: "mapped PDF text" } }
+            out.push(text)
+        }
+        text.clear()
+    }
+    if dict_depth > 0 { fail .Syntax { at: pos, msg: "unterminated PDF dictionary" } }
+    if active { fail .Syntax { at: pos, msg: "unterminated PDF text object" } }
+}
+
+priv fn mapped_pdf_text(data: [u8], mut doc: pdf.Doc, pages: [pdf.PageInfo]) -> str fails { pdf.Error } {
+    let budget = PdfBudget {}
+    let maps = Map.new<pdf.ObjId, UnicodeMap>()
+    let out = ""
+    for page in pages {
+        let page_id = pdf.get_obj(data, mut doc, page.obj_num)?
+        let .Some(contents) = pdf_field(data, mut doc, page_id, "Contents", mut budget)? else { continue }
+        let .Some(res) = page.inh_resources else { fail .Unsupported { what: "missing page resources" } }
+        let resources = pdf.resolve_obj(data, mut doc, res)?
+        let fonts = pdf_field(data, mut doc, resources, "Font", mut budget)? ?? resources
+        let combined = std.bytes.Bytes.new()
+        if pdf.arena_get(doc.arena, contents) is .Array { start, len } {
+            if len > 65536 { fail .LimitExceeded { what: "PDF content streams per page" } }
+            for i in 0..len.to_u64() {
+                let ref_id = doc.arena.items()[start.to_u64() + i]
+                let id = pdf.resolve_obj(data, mut doc, ref_id)?
+                combined.push_bytes(stream_bytes(data, doc, id, mut budget)?)
+                combined.push_byte(10)
+            }
+        } else {
+            combined.push_bytes(stream_bytes(data, doc, contents, mut budget)?)
+        }
+        mapped_page(data, mut doc, fonts, combined.view_of(), mut maps, mut budget, mut out)?
+        out.push("\u{c}")
+    }
+    out
+}

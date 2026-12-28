@@ -1,0 +1,187 @@
+namespace cam
+
+// Resolve against the actual working directory, including symlinks before "..".
+// PWD can refer to a different directory in a parent application.
+pub fn absolute_path(p: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let ex = expand_tilde(p)
+    std.sys.Fs.resolve(ex) ?? std.path.join(std.sys.Fs.resolve(".") ?? ".", ex)
+}
+
+pub fn has_glob_chars(s: str) -> bool {
+    s.contains("*") || s.contains("?") || s.contains("[")
+}
+
+fn class_matches(cls: str, ch: u32) -> bool {
+    let negate = cls.starts_with("!") || cls.starts_with("^")
+    let k: u64 = if negate { 1 } else { 0 }
+    while k < cls.len() {
+        let lo = std.text.decode_char(cls, k)
+        k += lo.len
+        if k + 1 < cls.len() && cls.byte(k) == 45 {
+            let hi = std.text.decode_char(cls, k + 1)
+            k += 1 + hi.len
+            if ch >= lo.c && ch <= hi.c { return !negate }
+        } else if ch == lo.c { return !negate }
+    }
+    negate
+}
+
+// Only the most recent star needs a retry point. Wildcards consume whole
+// Unicode scalars, never continuation bytes or an exponential recursion tree.
+pub fn glob_match(pat: str, name: str) -> bool {
+    let p: u64 = 0
+    let n: u64 = 0
+    let star: Option<u64> = .None
+    let retry: u64 = 0
+    while n < name.len() {
+        let ch = std.text.decode_char(name, n)
+        if p < pat.len() {
+            let token = std.text.decode_char(pat, p)
+            if token.c == 42 {
+                p += 1
+                star = .Some(p)
+                retry = n
+                continue
+            }
+            let end = if token.c == 91 { pat.find_from("]", p + 1) ?? pat.len() } else { pat.len() }
+            if end < pat.len() && end > p + 1 {
+                if class_matches(pat[p + 1..end], ch.c) {
+                    p = end + 1
+                    n += ch.len
+                    continue
+                }
+            } else if token.c == 63 || token.c == ch.c {
+                p += token.len
+                n += ch.len
+                continue
+            }
+        }
+        let .Some(after_star) = star else { return false }
+        retry += std.text.decode_char(name, retry).len
+        n = retry
+        p = after_star
+    }
+    while p < pat.len() && pat.byte(p) == 42 { p += 1 }
+    p == pat.len()
+}
+
+fn skip_component(part: str) -> bool {
+    part.starts_with(".") || part == "__pycache__" || part == "node_modules" || part == "venv"
+}
+
+// Prune excluded trees before listing them. Directory symlinks are never
+// followed during traversal, even if they point back to the walk root.
+priv fn descend(root: str, exclude: str, include_dirs: bool, include_files: bool, mut problems: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let pending: Vec<str> = [root.clone()]
+    let found: Vec<str> = []
+    while !pending.is_empty() {
+        let dir = pending.pop() ?? break
+        let entries = std.sys.Fs.list(dir) catch {
+            std.sys.IoError { .. } => { problems.push(dir); continue },
+        }
+        for item in entries {
+            if skip_component(item.name) { continue }
+            let child = std.path.join(dir, item.name)
+            if item.kind is .Dir {
+                if child == exclude { continue }
+                if include_dirs { found.push(child.clone()) }
+                pending.push(child)
+            } else if include_files && (include_dirs || known_ext(ext_lower(item.name))) {
+                if item.kind is .File { found.push(child) }
+                else if item.kind is .Symlink {
+                    let resolved = std.sys.Fs.resolve(child) catch { std.sys.IoError { .. } => continue }
+                    let st = std.sys.Fs.stat(resolved) catch { std.sys.IoError { .. } => continue }
+                    if st.kind is .File { found.push(resolved) }
+                }
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+fn glob_expand(pattern: str, exclude: str, mut problems: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let ex = if std.os.windows() { pattern.replace("\\", "/") } else { pattern.clone() }
+    let base = if ex.starts_with("/") { "/" } else { std.sys.Fs.resolve(".") ?? "." }
+    let segs = ex.split("/")
+    let candidates: Vec<str> = [base]
+    for i in 0..segs.len() {
+        let seg = segs[i]
+        if seg.is_empty() || seg == "." { continue }
+        let next = Set.new<str>()
+        for dir in candidates {
+            if seg == "**" {
+                if next.insert(dir.clone()) {
+                    for child in descend(dir, exclude, true, i + 1 == segs.len(), mut problems) {
+                        let _ = next.insert(child.clone())
+                    }
+                }
+            } else if has_glob_chars(seg) {
+                let entries = std.sys.Fs.list(dir) catch {
+                    std.sys.IoError { kind: .NotDir, .. } | std.sys.IoError { kind: .NotFound, .. } => continue,
+                    std.sys.IoError { .. } => { problems.push(dir.clone()); continue },
+                }
+                for e in entries {
+                    if e.name.starts_with(".") && !seg.starts_with(".") { continue }
+                    if i + 1 < segs.len() && !(e.kind is .Dir) { continue }
+                    if glob_match(seg, e.name) && std.path.join(dir, e.name) != exclude {
+                        let _ = next.insert(std.path.join(dir, e.name))
+                    }
+                }
+            } else {
+                let cand = if std.os.windows() && i == 0 && seg.ends_with(":") { "$seg/" }
+                    else { std.path.join(dir, seg) }
+                if std.sys.Fs.exists(cand) ?? false { let _ = next.insert(cand) }
+            }
+        }
+        candidates.clear()
+        for path in next.items_view() { candidates.push(path.clone()) }
+    }
+    candidates.sort()
+    candidates
+}
+
+pub fn resolve_inputs(raw_paths: [str], recursive: bool, exclude: str) -> ResolvedInputs needs { std.sys.Env, std.sys.Fs } {
+    let files = Set.new<str>()
+    let visited = Set.new<str>()
+    let result = ResolvedInputs { files: [], missing: [], directories: [], inaccessible: [] }
+    for raw in raw_paths {
+        if raw.is_empty() { result.missing.push(""); continue }
+        let ex = expand_tilde(raw)
+        let matches: Vec<str> = if has_glob_chars(ex) && !(std.sys.Fs.exists(ex) ?? false) {
+            glob_expand(ex, exclude, mut result.inaccessible)
+        } else { [ex] }
+        if matches.is_empty() { result.missing.push(raw.clone()) }
+        for item in matches {
+            let path = absolute_path(item)
+            let st = std.sys.Fs.stat(path) catch {
+                std.sys.IoError { kind: .NotFound, .. } | std.sys.IoError { kind: .NotDir, .. } => {
+                    result.missing.push(item.clone())
+                    continue
+                },
+                std.sys.IoError { .. } => { result.inaccessible.push(item.clone()); continue },
+            }
+            if st.kind is .Dir {
+                if !visited.insert(path.clone()) { continue }
+                if !recursive { result.directories.push(path); continue }
+                for file in descend(path, exclude, false, true, mut result.inaccessible) {
+                    let _ = files.insert(file.clone())
+                }
+            } else if st.kind is .File {
+                let _ = files.insert(path)
+            } else {
+                result.inaccessible.push(item.clone())
+            }
+        }
+    }
+    let identities = Set.new<std.sys.FileId>()
+    for file in files.items_view() {
+        if (try std.sys.Fs.stat(file)) is .Ok(st) {
+            if st.file_id() is .Some(id) {
+                if !identities.insert(id) { continue }
+            }
+        }
+        result.files.push(file.clone())
+    }
+    result
+}

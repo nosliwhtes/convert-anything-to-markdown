@@ -20,19 +20,19 @@ pub fn chain_for(kind: FileKind) -> Vec<str> {
     } else if kind is .Csv {
         for n in ["csv", "anydoc"] { v.push(n.clone()) }
     } else if kind is .Html {
-        v.push("html".clone())
+        v.push("html")
     } else if kind is .Epub {
         for n in ["epub", "anydoc"] { v.push(n.clone()) }
     } else if kind is .Rtf {
         for n in ["rtf", "pandoc", "anydoc"] { v.push(n.clone()) }
     } else if kind is .Markdown {
-        v.push("markdown-passthrough".clone())
+        v.push("markdown-passthrough")
     } else if kind is .Plaintext {
-        v.push("plaintext".clone())
+        v.push("plaintext")
     } else if kind is .Image {
-        v.push("tesseract".clone())
+        v.push("tesseract")
     } else if kind is .Vcf {
-        v.push("vcf".clone())
+        v.push("vcf")
     }
     v
 }
@@ -51,7 +51,7 @@ pub fn extract_anydoc(path: str, data: [u8]) -> Attempt needs { std.sys.Host } {
     let _ = data
     let bin = match find_on_path("anydoc") {
         .Some(b) => b,
-        .None => return Attempt.Unavailable { msg: "anydoc CLI not found — install with: npm install -g @firecrawl/anydoc (or run `cam deps --install`)".clone() },
+        .None => return Attempt.Unavailable { msg: "anydoc CLI not found — install with: npm install -g @firecrawl/anydoc (or run `cam deps --install`)" },
     }
     let cmd = std.sys.command(bin)
     std.sys.arg(mut cmd, path)
@@ -62,16 +62,16 @@ pub fn extract_anydoc(path: str, data: [u8]) -> Attempt needs { std.sys.Host } {
         .Code { code } => {
             if code == 0 {
                 let md = out.stdout.clone()
-                return Attempt.Ok { e: Extracted { markdown: md.clone(), engine: "anydoc".clone(), pages: Option.None, word_count: word_count(md), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+                return Attempt.Ok { e: Extracted { markdown: md.clone(), engine: "anydoc", pages: Option.None, word_count: word_count(md), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
             }
-            let err = trim_ws(out.stderr.clone())
+            let err = trim_ws(out.stderr)
             if code == 1 {
                 return Attempt.Failed { msg: "anydoc failed on ${base_name(path)}: $err" }
             }
             return Attempt.Failed { msg: "anydoc exited with code $code on ${base_name(path)}: $err" }
         },
         _ => {
-            let err = trim_ws(out.stderr.clone())
+            let err = trim_ws(out.stderr)
             return Attempt.Failed { msg: "anydoc exited abnormally on ${base_name(path)}: $err" }
         },
     }
@@ -81,7 +81,7 @@ pub fn extract_rtf_pandoc(path: str, data: [u8]) -> Attempt needs { std.sys.Host
     let _ = data
     let bin = match find_on_path("pandoc") {
         .Some(b) => b,
-        .None => return Attempt.Unavailable { msg: "pandoc is not on PATH (install: macOS `brew install pandoc`, Linux via apt/dnf/pacman, Windows via https://pandoc.org)".clone() },
+        .None => return Attempt.Unavailable { msg: "pandoc is not on PATH (install: macOS `brew install pandoc`, Linux via apt/dnf/pacman, Windows via https://pandoc.org)" },
     }
     let cmd = std.sys.command(bin)
     for a in ["-f", "rtf", "-t", "gfm", path.clone()] { std.sys.arg(mut cmd, a) }
@@ -91,15 +91,15 @@ pub fn extract_rtf_pandoc(path: str, data: [u8]) -> Attempt needs { std.sys.Host
     match out.status {
         .Code { code } => {
             if code != 0 {
-                let err = trim_ws(out.stderr.clone())
-                let cut = if err.len() > 500 { err[0..500].clone() } else { err }
+                let err = trim_ws(out.stderr)
+                let cut = if err.len() > 500 { err[0..err.floor_char_boundary(500)].clone() } else { err }
                 return Attempt.Failed { msg: "pandoc exited $code: $cut" }
             }
         },
         _ => return Attempt.Failed { msg: "pandoc exited abnormally on ${base_name(path)}" },
     }
-    let md = "${trim_ws(out.stdout.clone())}\n"
-    Attempt.Ok { e: Extracted { markdown: md.clone(), engine: "pandoc".clone(), pages: Option.None, word_count: word_count(md), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+    let md = "${trim_ws(out.stdout)}\n"
+    Attempt.Ok { e: Extracted { markdown: md.clone(), engine: "pandoc", pages: Option.None, word_count: word_count(md), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
 }
 
 // ---- dispatch -------------------------------------------------------------
@@ -151,172 +151,97 @@ pub fn reorder_chain(chain: Vec<str>, override_name: Option<str>, mut warnings: 
     }
 }
 
-pub fn unique_candidate(dir: str, stem: str) -> Option<str> needs { std.sys.Fs } {
-    let s = strip_counter(stem)
-    let first = path_join(dir, "$s.md")
-    if !(std.sys.Fs.exists(first.clone()) ?? false) { return Option.Some(first) }
-    let i: u64 = 1
-    while i < 10_000 {
-        let b = std.bytes.Bytes.new()
-        b.push_u64(i)
-        let num = b.to_str() ?? ""
-        let cand = path_join(dir, "$s ($num).md")
-        if !(std.sys.Fs.exists(cand.clone()) ?? false) { return Option.Some(cand) }
-        i = i + 1
-    }
-    Option.None
+pub fn is_helper(name: str) -> bool {
+    name == "anydoc" || name == "pandoc" || name == "pdf_ocr" || name == "tesseract"
 }
 
-pub fn overwrite_candidate(dir: str, stem: str) -> str {
-    let s = strip_counter(stem)
-    path_join(dir, "$s.md")
-}
-
-// Write a fresh output file exclusively; walks the "(n)" name ladder on
-// collisions. Returns the claimed path or an error message.
-fn write_new_output(dir: str, stem: str, body: str) -> Result<str, str> needs { std.sys.Fs } {
-    let s = strip_counter(stem)
-    let mut_idx: u64 = 0
-    while mut_idx < 10_000 {
-        let cand = if mut_idx == 0 {
-            path_join(dir, "$s.md")
-        } else {
-            let b = std.bytes.Bytes.new()
-            b.push_u64(mut_idx)
-            let num = b.to_str() ?? ""
-            path_join(dir, "$s ($num).md")
+// Conversion is native unless the user requests a specific helper or opts
+// into the full fallback chain. Merely installing a program never enables it.
+fn enabled_engines(kind: FileKind, opts: CliOpts, mut warnings: Vec<str>) -> Vec<str> {
+    let ordered = reorder_chain(chain_for(kind), opts.engine, mut warnings)
+    let enabled: Vec<str> = []
+    for name in ordered {
+        if opts.allow_helpers || !is_helper(name) || opts.engine == .Some(name.clone()) {
+            enabled.push(name.clone())
         }
-        let opened = try { std.sys.Fs.open(cand.clone(), .CreateNew)? } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .Exists {
-                    mut_idx = mut_idx + 1
-                    continue
-                }
-                return Result.Err("cannot write output: $cand")
-            },
-        }
-        let wrote = try { std.sys.Fs.write_all(opened, body)? } catch { std.sys.IoError { .. } => { std.sys.Fs.close_quiet(opened); return Result.Err("cannot write output: $cand") } }
-        let _ = wrote
-        try { std.sys.Fs.close(opened)? } catch { std.sys.IoError { .. } => return Result.Err("cannot write output: $cand") }
-        return Result.Ok(cand)
     }
-    Result.Err("no available output name for $s.md in $dir")
+    enabled
 }
 
-pub fn convert_one(
-    path: str,
-    output_dir: Option<str>,
-    include_frontmatter: bool,
-    engine_override: Option<str>,
-    overwrite: bool,
-    dry_run: bool,
-) -> Outcome needs { std.sys.Host } {
-    let st = try { std.sys.Fs.stat(path.clone())? } catch { std.sys.IoError { .. } => return failed_outcome(path.clone(), FileKind.Unknown, "file not found: $path") }
-    if !(st.kind is .File) {
-        return failed_outcome(path.clone(), FileKind.Unknown, "file not found: $path")
+pub fn convert_one(path: str, out_dir: str, opts: CliOpts, mut batch: OutputBatch) -> Outcome needs { std.sys.Host } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 256 * 1024 * 1024) catch {
+        std.sys.IoError { kind: .Invalid, .. } => return failed_outcome(path, .Unknown, "not a regular file or exceeds the 256 MiB input limit: $path"),
+        std.sys.IoError { .. } => return failed_outcome(path, .Unknown, "cannot read input: $path"),
     }
-    let data = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => return failed_outcome(path.clone(), FileKind.Unknown, "cannot read input: $path") }
-    let view = data.view_of()
-    let mut_kind = detect_kind(path.clone())
-    if mut_kind is .PdfText && is_scanned_pdf(view) { mut_kind = FileKind.PdfScanned }
-    let kind = mut_kind
-
-    let base_chain = chain_for(kind)
-    if base_chain.len() == 0 {
-        let msg = "unsupported file kind: '${kind_name(kind)}' for ${base_name(path)}. Supported: PDF, DOCX, PPTX, XLSX, ODT, ODS, ODP, CSV, HTML, EPUB, RTF, MD/TXT, PNG/JPG/TIFF/BMP/WEBP."
-        return failed_outcome(path.clone(), kind, msg)
+    let bytes = data.view_of()
+    let kind = detect_bytes(path, bytes)
+    if kind is .Unknown {
+        return failed_outcome(path, kind, "unsupported file kind: ${base_name(path)}")
     }
-    let warnings = Vec.new<str>()
-    let chain = reorder_chain(base_chain, engine_override, mut warnings)
-
-    let out_dir = match output_dir {
-        .Some(d) => d,
-        .None => desktop_dir(),
-    }
-    if !dry_run {
-        let made = try { std.sys.Fs.make_dir_all(out_dir.clone())? } catch { std.sys.IoError { .. } => return failed_outcome(path.clone(), kind, "cannot prepare output directory $out_dir") }
-        let _ = made
-    }
-
-    let attempted = Vec.new<str>()
+    let warnings: Vec<str> = []
+    let chain = enabled_engines(kind, opts, mut warnings)
+    let attempted: Vec<str> = []
     let timer = std.time.Timer.start()
-    let result: Option<Extracted> = Option.None
-    let mut_result: Option<Extracted> = Option.None
-    for engine in chain {
-        attended(mut attempted, engine.clone())
-        let attempt = run_engine(engine.clone(), path.clone(), view, kind)
-        match attempt {
+    let result: Option<Extracted> = .None
+    let i: u64 = 0
+    while i < chain.len() {
+        let engine = chain[i].clone()
+        i += 1
+        if attempted.contains(engine) { continue }
+        attempted.push(engine.clone())
+        match run_engine(engine, path, bytes, kind) {
             .Ok { e } => {
-                if trim_ws(e.markdown.clone()).is_empty() {
-                    warnings.push("$engine returned empty output; trying next extractor".clone())
+                if e.markdown.trim().is_empty() {
+                    warnings.push("$engine returned empty output")
                     continue
                 }
-                mut_result = Option.Some(e)
+                result = .Some(e)
                 break
             },
             .Unavailable { msg } => warnings.push("$engine unavailable: $msg"),
-            .Failed { msg } => warnings.push("$engine failed: $msg"),
+            .Failed { msg } => {
+                if engine == "pdf" && msg == PDF_NO_TEXT {
+                    kind = .PdfScanned
+                    if opts.allow_helpers {
+                        chain = chain_for(kind)
+                        i = 0
+                    }
+                }
+                warnings.push("$engine failed: $msg")
+            },
         }
     }
-    let _ = result
     let duration_ms = std.time.Timer.elapsed_ms(timer)
-
-    let extracted = match mut_result {
-        .Some(e) => e,
-        .None => {
-            let joined = std.text.join(warnings, "; ")
-            let o = failed_outcome(path.clone(), kind, "all extractors failed or were unavailable: $joined")
-            o.fallback_chain = attempted
-            o.warnings = warnings
-            return o
-        },
-    }
-
-    // Engine warnings first, then the chain warnings.
-    let all_warnings = Vec.new<str>()
-    for w in extracted.warnings { all_warnings.push(w.clone()) }
-    for w in warnings { all_warnings.push(w.clone()) }
-
-    let mut_body = extracted.markdown.clone()
-    if include_frontmatter {
-        let sha = sha256_hex(view)
-        let header = build_frontmatter(path.clone(), base_name(path.clone()), sha, extracted.engine.clone(), attempted.view_of(), extracted.pages, extracted.word_count, duration_ms, all_warnings.view_of(), extracted.extra.view_of())
-        mut_body = "$header$mut_body"
-    }
-
-    let stem = safe_stem(path.clone())
-    let out_path: str = if dry_run {
-        match unique_candidate(out_dir.clone(), stem) {
-            .Some(p) => p,
-            .None => return failed_outcome(path.clone(), kind, "no available output name for ${base_name(path)} in $out_dir"),
+    let .Some(extracted) = result else {
+        if !opts.allow_helpers && (chain_for(kind).any { name => is_helper(name) && !attempted.contains(name) }) {
+            warnings.push("external fallbacks disabled (use --allow-helpers to enable installed tools)")
         }
-    } else if overwrite {
-        let p = overwrite_candidate(out_dir.clone(), stem)
-        let wrote = try { std.sys.Fs.write_atomic(p.clone(), mut_body.clone())? } catch { std.sys.IoError { .. } => return failed_outcome(path.clone(), kind, "cannot write output: $p") }
-        let _ = wrote
-        p
-    } else {
-        match write_new_output(out_dir.clone(), stem, mut_body.clone()) {
-            .Ok(p) => p,
-            .Err(msg) => return failed_outcome(path.clone(), kind, msg),
+        let joined = std.text.join(warnings, "; ")
+        let o = failed_outcome(path, kind, "no extractor succeeded: $joined")
+        o.duration_ms = duration_ms
+        o.fallback_chain = attempted
+        o.warnings = warnings
+        return o
+    }
+
+    for warning in extracted.warnings { warnings.push(warning.clone()) }
+    let body = ""
+    if !opts.dry_run {
+        if !opts.no_frontmatter {
+            body = build_frontmatter(path, sha256_hex(bytes), extracted.engine, attempted.view_of(),
+                extracted.pages, extracted.word_count, duration_ms, warnings.view_of(), extracted.extra.view_of())
         }
+        body.push(extracted.markdown)
     }
-
-    Outcome {
-        source: path.clone(),
-        kind: kind,
-        ok: true,
-        output: Option.Some(out_path),
-        engine: extracted.engine.clone(),
-        pages: extracted.pages,
-        word_count: extracted.word_count,
-        duration_ms: duration_ms,
-        warnings: all_warnings,
-        fallback_chain: attempted,
-        error: Option.None,
+    let output = save_output(out_dir, safe_stem(path), body, opts, mut batch)
+    let outcome = Outcome {
+        source: path.clone(), kind: kind_name(kind), ok: false, output: .None,
+        engine: extracted.engine, pages: extracted.pages, word_count: extracted.word_count,
+        duration_ms: duration_ms, warnings: warnings, fallback_chain: attempted, error: .None,
     }
-}
-
-fn attended(mut attempted: Vec<str>, name: str) {
-    attempted.push(name.clone())
+    match output {
+        .Ok(dest) => { outcome.ok = true; outcome.output = .Some(dest) },
+        .Err(msg) => outcome.error = .Some(msg),
+    }
+    outcome
 }

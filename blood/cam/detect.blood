@@ -1,7 +1,6 @@
 namespace cam
 
-// File-kind detection: extension table, magic-byte sniffing and the
-// scanned-PDF heuristic, ported from the Python oracle.
+// Detect file types from extension, signatures and ZIP central directories.
 
 pub fn ext_kind(ext: str) -> Option<FileKind> {
     if ext == ".pdf" { return Option.Some(FileKind.PdfText) }
@@ -48,14 +47,29 @@ pub fn str_start_with_bytes(data: [u8], sig: str) -> bool {
 }
 
 pub fn classify_ooxml(data: [u8]) -> FileKind {
-    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => return FileKind.Unknown }
-    for entry in zip.Archive.entries(archive) {
-        if entry.path.starts_with("word/") { return FileKind.Docx }
-        if entry.path.starts_with("ppt/") { return FileKind.Pptx }
-        if entry.path.starts_with("xl/") { return FileKind.Xlsx }
-        if entry.path.starts_with("OEBPS/") || entry.path == "mimetype" { return FileKind.Epub }
+    let .Some(archive) = zip_bytes(data) else { return .Unknown }
+    let epub = false
+    for entry in archive.entries() {
+        match entry.path {
+            "word/document.xml" => return .Docx,
+            "ppt/presentation.xml" => return .Pptx,
+            "xl/workbook.xml" => return .Xlsx,
+            "META-INF/container.xml" => epub = true,
+            "mimetype" if entry.uncompressed_size <= 128 => {
+                let bytes = archive.bytes("mimetype", zip.Options { max_inflate_bytes: 128 }) ?? []
+                let mime = std.text.from_utf8(bytes) ?? ""
+                match mime.trim() {
+                    "application/epub+zip" => return .Epub,
+                    "application/vnd.oasis.opendocument.text" => return .Odt,
+                    "application/vnd.oasis.opendocument.spreadsheet" => return .Ods,
+                    "application/vnd.oasis.opendocument.presentation" => return .Odp,
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
     }
-    FileKind.Unknown
+    if epub { .Epub } else { .Unknown }
 }
 
 pub fn detect_magic(data: [u8]) -> FileKind {
@@ -66,20 +80,24 @@ pub fn detect_magic(data: [u8]) -> FileKind {
     if bytes_start_with(data, [255u8, 216, 255]) { return FileKind.Image }
     if str_start_with_bytes(data, "GIF87a") || str_start_with_bytes(data, "GIF89a") { return FileKind.Image }
     if bytes_start_with(data, [73u8, 73, 42, 0]) || bytes_start_with(data, [77u8, 77, 0, 42]) { return FileKind.Image }
-    if str_start_with_bytes(data, "RIFF") { return FileKind.Image }
-    if str_start_with_bytes(data, "<html") || str_start_with_bytes(data, "<!DOCTYPE") { return FileKind.Html }
-    FileKind.Unknown
+    if data.len() >= 12 && str_start_with_bytes(data, "RIFF") && str_start_with_bytes(data[8..12], "WEBP") { return .Image }
+    if str_start_with_bytes(data, "BM") && data.len() >= 54 && data[6] == 0 && data[7] == 0 { return .Image }
+    let n = std.bytes.utf8_safe_prefix_len(data, 512)
+    let head = ascii_lower(std.text.from_utf8_slice(data[0..n]) ?? "").trim()
+    let start = if head.starts_with("\u{feff}") { head[3..head.len()].trim() } else { head }
+    if start.starts_with("<html>") || start.starts_with("<html ") || start.starts_with("<!doctype html") { return .Html }
+    if start.starts_with("begin:vcard") { return .Vcf }
+    .Unknown
 }
 
 pub fn looks_like_text(head: [u8]) -> bool {
     if head.is_empty() { return false }
-    // Valid UTF-8?
-    let valid = try std.text.from_utf8_slice(head)
-    let _ = valid
+    if bytes_start_with(head, [255, 254]) || bytes_start_with(head, [254, 255]) { return true }
+    if (try std.text.from_utf8_slice(head)).is_err() { return false }
     let printable: u64 = 0
-    for i in 0..head.len() {
-        let b = head[i]
-        if (b >= 0x20 && b < 0x7f) || b == 0x09 || b == 0x0a || b == 0x0d || b >= 0x80 { printable = printable + 1 }
+    for b in head {
+        if b == 0 { return false }
+        if (b >= 32 && b != 127) || is_ws(b) { printable += 1 }
     }
     printable * 10 >= head.len() * 9
 }
@@ -92,82 +110,20 @@ pub fn text_ext_hint(ext: str) -> bool {
     false
 }
 
-// Classify a path. Reads only the first 512 bytes for magic sniffing.
-pub fn detect_kind(path: str) -> FileKind needs { std.sys.Host } {
-    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return FileKind.Unknown }
-    if !(st.kind is .File) { return FileKind.Unknown }
+// Use the exact bytes being converted. A ZIP directory lives at the end of
+// the file, so a 512-byte prefix can never reliably identify Office archives.
+pub fn detect_bytes(path: str, data: [u8]) -> FileKind {
     let ext = ext_lower(path)
     if ext_kind(ext) is .Some(kind) { return kind }
-
-    let data = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return FileKind.Unknown }
-    let head = if data.len() > 512u64 { data[0..512] } else { data.view_of() }
-    let magic = detect_magic(head)
+    let magic = detect_magic(data)
     if !(magic is .Unknown) { return magic }
-    if text_ext_hint(ext) { return FileKind.Plaintext }
-    if looks_like_text(head) { return FileKind.Plaintext }
-    FileKind.Unknown
-}
-
-pub fn printable_non_space_count(s: [u8]) -> u64 {
-    let n: u64 = 0
-    for i in 0..s.len() {
-        let c = s[i]
-        if c > 32 && c != 127 { n = n + 1 }
-    }
-    n
-}
-
-// Average printable chars per sampled page below 100 -> scanned PDF.
-pub fn is_scanned_pdf(data: [u8]) -> bool {
-    let doc = try { pdf.parse_doc(data)? } catch { _ => return false }
-    let pages = try { pdf.collect_pages(data, mut doc)? } catch { _ => return false }
-    let n = pages.len()
-    if n == 0 { return false }
-    let sample = Vec.new<pdf.PageInfo>()
-    if n <= 5 {
-        for i in 0..n { sample.push(pages[i]) }
-    } else {
-        for i in 0..5 {
-            let idx = (n * i) / 5
-            sample.push(pages[idx])
-        }
-    }
-    let out = std.bytes.Bytes.new()
-    let res = try { pdf.extract_all_text(data, mut doc, sample.view_of(), mut out)? } catch { _ => return false }
-    let _ = res
-    let text = out.view_of()
-    let total: u64 = 0
-    let chunk_len: u64 = 0
-    let chunks: u64 = 0
-    for i in 0..text.len() {
-        if text[i] == 12 {
-            total = total + printable_non_space_count(text[chunk_len..i])
-            chunk_len = i + 1
-            chunks = chunks + 1
-        }
-    }
-    if chunk_len < text.len() {
-        total = total + printable_non_space_count(text[chunk_len..text.len()])
-        chunks = chunks + 1
-    }
-    if chunks == 0 { return true }
-    let denom = std.num.min<u64>(chunks, sample.len())
-    if denom == 0 { return true }
-    (total / denom) < 100
+    if text_ext_hint(ext) { return .Plaintext }
+    let n = if data.len() > 4096 { std.bytes.utf8_safe_prefix_len(data, 4096) } else { data.len() }
+    if looks_like_text(data[0..n]) { return .Plaintext }
+    .Unknown
 }
 
 // Open a zip archive from file bytes; None when the bytes are not a zip.
 pub fn zip_bytes(data: [u8]) -> Option<zip.Archive> {
-    let archive = try { zip.Archive.from_bytes(data)? } catch { _ => return Option.None }
-    Option.Some(archive)
-}
-
-pub fn read_zip_entry(data: [u8], name: str) -> Option<Vec<u8>> {
-    let archive = match zip_bytes(data) {
-        .Some(a) => a,
-        .None => return Option.None,
-    }
-    let opts = zip.Options.default()
-    let bytes = try { zip.Archive.bytes(archive, name, opts)? } catch { _ => return Option.None }
-    Option.Some(bytes)
+    (try zip.Archive.from_bytes(data)).ok()
 }

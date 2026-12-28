@@ -24,155 +24,112 @@ pub struct DepSpec {
 pub fn dep_specs() -> Vec<DepSpec> {
     let v = Vec.new<DepSpec>()
     v.push(DepSpec {
-        name: "tesseract".clone(),
-        purpose: "OCR for images and scanned PDFs".clone(),
-        apt: "tesseract-ocr".clone(),
-        dnf: "tesseract".clone(),
-        pacman: "tesseract".clone(),
-        brew: "tesseract".clone(),
-        npm: "".clone(),
-        url: "https://github.com/UB-Mannheim/tesseract/wiki".clone(),
+        name: "tesseract",
+        purpose: "OCR for images and scanned PDFs",
+        apt: "tesseract-ocr",
+        dnf: "tesseract",
+        pacman: "tesseract",
+        brew: "tesseract",
+        npm: "",
+        url: "https://github.com/UB-Mannheim/tesseract/wiki",
     })
     v.push(DepSpec {
-        name: "pdftoppm".clone(),
-        purpose: "rasterize PDF pages for OCR (poppler)".clone(),
-        apt: "poppler-utils".clone(),
-        dnf: "poppler-utils".clone(),
-        pacman: "poppler".clone(),
-        brew: "poppler".clone(),
-        npm: "".clone(),
-        url: "https://poppler.freedesktop.org/".clone(),
+        name: "pdftoppm",
+        purpose: "rasterize PDF pages for OCR (poppler)",
+        apt: "poppler-utils",
+        dnf: "poppler-utils",
+        pacman: "poppler",
+        brew: "poppler",
+        npm: "",
+        url: "https://poppler.freedesktop.org/",
     })
     v.push(DepSpec {
-        name: "pandoc".clone(),
-        purpose: "higher-fidelity RTF conversion".clone(),
-        apt: "pandoc".clone(),
-        dnf: "pandoc".clone(),
-        pacman: "pandoc-cli".clone(),
-        brew: "pandoc".clone(),
-        npm: "".clone(),
-        url: "https://pandoc.org/installing.html".clone(),
+        name: "pandoc",
+        purpose: "higher-fidelity RTF conversion",
+        apt: "pandoc",
+        dnf: "pandoc",
+        pacman: "pandoc-cli",
+        brew: "pandoc",
+        npm: "",
+        url: "https://pandoc.org/installing.html",
     })
     v.push(DepSpec {
-        name: "anydoc".clone(),
-        purpose: "legacy .doc/.xls/.ppt and fast Office/PDF conversion".clone(),
-        apt: "".clone(),
-        dnf: "".clone(),
-        pacman: "".clone(),
-        brew: "".clone(),
-        npm: "@firecrawl/anydoc".clone(),
-        url: "https://www.npmjs.com/package/@firecrawl/anydoc".clone(),
+        name: "anydoc",
+        purpose: "legacy .doc/.xls/.ppt and fast Office/PDF conversion",
+        apt: "",
+        dnf: "",
+        pacman: "",
+        brew: "",
+        npm: "@firecrawl/anydoc",
+        url: "https://www.npmjs.com/package/@firecrawl/anydoc",
     })
     v
 }
 
 pub fn find_on_path(prog: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let path_var = std.sys.Env.var("PATH") ?? ""
-    if path_var.is_empty() { return Option.None }
-    for dir in path_var.split(":") {
-        let d = trim_ws(dir)
-        if d.is_empty() { continue }
-        let cand = path_join(d, prog)
-        if std.sys.Fs.exists(cand.clone()) ?? false {
-            return Option.Some(cand)
-        }
-        // Windows: try common executable suffixes.
-        let cand_exe = path_join(d, "$prog.exe")
-        if std.sys.Fs.exists(cand_exe.clone()) ?? false {
-            return Option.Some(cand_exe)
-        }
-    }
-    Option.None
+    std.sys.which(prog, .BinaryOnly)
 }
 
-pub fn is_macos() -> bool needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var("OSTYPE") is .Some(v) {
-        if ascii_lower(v).contains("darwin") { return true }
-    }
-    if find_on_path("brew") is .Some(_) { return true }
-    false
-}
+pub fn is_macos() -> bool { std.os.macos() }
 
-pub fn is_windows() -> bool needs { std.sys.Env } {
-    if std.sys.Env.var("OS") is .Some(v) {
-        if ascii_lower(v) == "windows_nt" { return true }
-    }
-    false
-}
+pub fn is_windows() -> bool { std.os.windows() }
 
 pub fn linux_pkg_manager() -> str needs { std.sys.Env, std.sys.Fs } {
-    if find_on_path("apt-get") is .Some(_) { return "apt".clone() }
-    if find_on_path("dnf") is .Some(_) { return "dnf".clone() }
-    if find_on_path("pacman") is .Some(_) { return "pacman".clone() }
-    if find_on_path("zypper") is .Some(_) { return "zypper".clone() }
-    "unknown".clone()
+    if find_on_path("apt-get") is .Some(_) { return "apt" }
+    if find_on_path("dnf") is .Some(_) { return "dnf" }
+    if find_on_path("pacman") is .Some(_) { return "pacman" }
+    if find_on_path("zypper") is .Some(_) { return "zypper" }
+    "unknown"
 }
 
 // The install command for one dependency on this machine, as an argv the
 // caller prints or runs. Empty when no command applies.
-pub fn dep_install_argv(spec: DepSpec, mgr: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn dep_install_argv(spec: DepSpec, mgr: str) -> Vec<str> {
     let argv = Vec.new<str>()
+    if !spec.npm.is_empty() {
+        return ["npm", "install", "-g", spec.npm.clone()]
+    }
     if is_macos() {
         if !spec.brew.is_empty() {
-            argv.push("brew".clone())
-            argv.push("install".clone())
+            argv.push("brew")
+            argv.push("install")
             argv.push(spec.brew.clone())
         }
         return argv
     }
-    if is_windows() {
-        if !spec.npm.is_empty() {
-            argv.push("npm".clone())
-            argv.push("install".clone())
-            argv.push("-g".clone())
-            argv.push(spec.npm.clone())
-        }
-        return argv
-    }
-    // Linux: prefer npm for npm-only tools, else the system package manager.
-    if spec.apt.is_empty() && !spec.npm.is_empty() {
-        argv.push("npm".clone())
-        argv.push("install".clone())
-        argv.push("-g".clone())
-        argv.push(spec.npm.clone())
-        return argv
-    }
+    if is_windows() { return argv }
     if mgr == "apt" {
-        argv.push("sudo".clone())
-        argv.push("apt-get".clone())
-        argv.push("install".clone())
-        argv.push("-y".clone())
+        argv.push("sudo")
+        argv.push("apt-get")
+        argv.push("install")
+        argv.push("-y")
         argv.push(spec.apt.clone())
     } else if mgr == "dnf" {
-        argv.push("sudo".clone())
-        argv.push("dnf".clone())
-        argv.push("install".clone())
-        argv.push("-y".clone())
+        argv.push("sudo")
+        argv.push("dnf")
+        argv.push("install")
+        argv.push("-y")
         argv.push(spec.dnf.clone())
     } else if mgr == "pacman" {
-        argv.push("sudo".clone())
-        argv.push("pacman".clone())
-        argv.push("-S".clone())
-        argv.push("--noconfirm".clone())
+        argv.push("sudo")
+        argv.push("pacman")
+        argv.push("-S")
+        argv.push("--noconfirm")
         argv.push(spec.pacman.clone())
     } else if mgr == "zypper" {
-        argv.push("sudo".clone())
-        argv.push("zypper".clone())
-        argv.push("--non-interactive".clone())
-        argv.push("install".clone())
+        argv.push("sudo")
+        argv.push("zypper")
+        argv.push("--non-interactive")
+        argv.push("install")
         argv.push(spec.apt.clone())
-    } else if !spec.npm.is_empty() {
-        argv.push("npm".clone())
-        argv.push("install".clone())
-        argv.push("-g".clone())
-        argv.push(spec.npm.clone())
     }
     argv
 }
 
-pub fn run_install_argv(argv: Vec<str>) -> bool needs { std.sys.Process } {
+pub fn run_install_argv(argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     if argv.len() == 0 { return false }
-    let cmd = std.sys.command(argv[0].clone())
+    let .Some(exe) = find_on_path(argv[0]) else { return false }
+    let cmd = std.sys.command(exe)
     let k: u64 = 1
     while k < argv.len() {
         std.sys.arg(mut cmd, argv[k].clone())

@@ -1,0 +1,87 @@
+namespace cam
+
+// Build real xref offsets and stream lengths so these exercise the public
+// PDF parser as well as the secondary font decoder.
+fn fixture_pdf(stream: str, cmap: str) -> Vec<u8> {
+    let font = if cmap.is_empty() { "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>" }
+        else { "<< /Type /Font /Subtype /Type0 /BaseFont /Example /Encoding /Identity-H /ToUnicode 6 0 R >>" }
+    let objs: Vec<str> = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents [4 0 R] >>",
+        "<< /Length ${stream.len()} >>\nstream\n$stream\nendstream",
+        font,
+        "<< /Length ${cmap.len()} >>\nstream\n$cmap\nendstream",
+    ]
+    let data = "%PDF-1.7\n"
+    let offsets = "xref\n0 7\n0000000000 65535 f \n"
+    for i in 0..objs.len() {
+        let pos = std.text.show(data.len())
+        offsets.push(std.text.repeat("0", 10 - pos.len()))
+        offsets.push("$pos 00000 n \n")
+        data.push("${i + 1} 0 obj\n${objs[i]}\nendobj\n")
+    }
+    let xref = data.len()
+    data.push("${offsets}trailer\n<< /Size 7 /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.of_str(data)
+}
+
+test "short text PDF stays native without OCR" {
+    let pdf = fixture_pdf("BT /F1 12 Tf 72 700 Td (Hi) Tj ET", "")
+    let .Ok { e } = extract_pdf_text("short.pdf", pdf) else { assert false; return }
+    assert e.markdown == "Hi\n"
+    assert e.pages == .Some(1)
+}
+
+test "PDF with no text is distinguished from invalid PDF" {
+    let .Failed { msg: blank } = extract_pdf_text("blank.pdf", fixture_pdf("q Q", "")) else { assert false; return }
+    let .Failed { msg: bad } = extract_pdf_text("bad.pdf", [1, 2, 3]) else { assert false; return }
+    assert blank == PDF_NO_TEXT
+    assert bad != PDF_NO_TEXT
+}
+
+test "PDF ToUnicode decodes ranges ligatures supplementary characters and TJ spacing" {
+    let cmap = "begincmap\n2 beginbfchar\n<0001> <00660069>\n<0002> <D83DDE00>\nendbfchar\n2 beginbfrange\n<0003> <0005> <0041>\n<0006> <0007> [<4E2D> <6587>]\nendbfrange\nendcmap"
+    let stream = "BT /F1 12 Tf 72 700 Td [<000300040005> -300 <00010002>] TJ 0 -12 Td <00060007> Tj ET"
+    let data = fixture_pdf(stream, cmap)
+    let .Ok { e } = extract_pdf_text("unicode.pdf", data) else { assert false; return }
+    assert e.markdown == "ABC fi😀\n中文\n"
+    assert e.engine == "pdf"
+}
+
+test "PDF ToUnicode handles octal escapes and rejects missing glyphs" {
+    let cmap = "1 beginbfchar <01> <00E9> endbfchar"
+    let data = fixture_pdf("BT /F1 10 Tf (\\001) Tj ET", cmap)
+    let .Ok { e } = extract_pdf_text("a.pdf", data) else { assert false; return }
+    assert e.markdown == "é\n"
+    let missing = fixture_pdf("BT /F1 10 Tf <02> Tj ET", cmap)
+    assert extract_pdf_text("b.pdf", missing) is .Failed { .. }
+}
+
+test "PDF ToUnicode rejects invalid sizes and UTF16 without expanding ranges" {
+    let budget: u64 = 10
+    assert (try read_cmap("1 beginbfrange <00000000> <FFFFFFFF> <0000> endbfrange", mut budget)).is_err()
+    assert budget == 10
+    assert (try read_cmap("1 beginbfchar <01> <D800> endbfchar", mut budget)).is_err()
+    assert (try read_cmap("1 beginbfchar <01> <ZZ> endbfchar", mut budget)).is_err()
+}
+
+test "PDF fonts can be selected outside BT with escaped names and tagged metadata" {
+    let cmap = "1 beginbfchar <01> <00E9> endbfchar"
+    for stream in ["/F1 10 Tf BT <01> Tj ET", "BT /F#31 10 Tf <01> Tj ET",
+        "BT /F1 10 Tf /Span << /ActualText <FEFF00E9> >> BDC <01> Tj EMC ET"] {
+        let data = fixture_pdf(stream, cmap)
+        let .Ok { e } = extract_pdf_text("tagged.pdf", data) else { assert false; return }
+        assert e.markdown == "é\n"
+    }
+}
+
+test "PDF simple font encodings distinguish MacRoman from Windows-1252" {
+    let mac = simple_font(true)
+    let win = simple_font(false)
+    assert mac.glyphs.len() == 256
+    assert mac.glyphs.lookup(142) == .Some("é")
+    assert mac.glyphs.lookup(255) == .Some("ˇ")
+    assert win.glyphs.lookup(233) == .Some("é")
+    assert win.glyphs.lookup(128) == .Some("€")
+}

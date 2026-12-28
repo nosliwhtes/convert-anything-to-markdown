@@ -16,15 +16,15 @@
 
 ## Testing
 
-- [ ] Tests pass (`cd src && pytest`)
-- [ ] Linter passes (`ruff check .`)
+- [ ] Native checks pass (`cd blood/cam && blood check && blood lint && blood test --engine native && blood build`)
+- [ ] Reference checks pass when applicable
 - [ ] Tested manually with a real file (describe below)
 
 <!-- What file(s) did you test with? What engine was selected? Did the output look correct? -->
 
 ## Checklist
 
-- [ ] New extractors raise `ExtractorUnavailable` when their tool is missing
-- [ ] New extractors are wired into the appropriate chain in `router.py`
+- [ ] External helpers require explicit opt-in
+- [ ] New extractors are wired into the appropriate chain in `engines.blood`
 - [ ] README.md updated if formats or engines changed
 - [ ] No hardcoded paths, secrets, or personal info in the code

@@ -1,6 +1,7 @@
 Package {
     name: "cam"
-    version: "0.1.0"
+    version: "2.2.0"
     entry: "cam.main"
-    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "csv", source: .Blood }, Dep { name: "pdf", source: .Blood }]
+    deps: [Dep { name: "zip", source: .Blood }, Dep { name: "xml", source: .Blood }, Dep { name: "csv", source: .Blood }, Dep { name: "pdf", source: .Blood }, Dep { name: "html", source: .Blood }]
+    toolchain: "0.0.26"
 }

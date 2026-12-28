@@ -1,187 +1,147 @@
 namespace cam
 
-// EPUB engine: ZIP container + OPF package document + spine-ordered XHTML
-// chapters converted with the pure-Blood HTML walker.
-
-fn epub_attr_value(data: [u8], want_tag_local: str, want_attr: str) -> Option<str> {
-    let sc = xml.Scanner.new()
-    sc.push(data)
-    sc.finish()
-    let done = false
-    while !done {
-        match xml_step(mut sc) {
-            .Token { token } => {
-                let kind = token.kind
-                let buf = sc.buffer()
-                if (kind is .StartTag || kind is .EmptyTag) && token.named(buf, want_tag_local) {
-                    let v = attr_str(token, buf, want_attr)
-                    if !v.is_empty() { return Option.Some(v) }
-                }
-            },
-            .NeedMore => { },
-            .Eof => { done = true },
+// EPUB is one ZIP, not one archive per chapter. Validate the container and
+// package XML with the same streaming reader used for Office parts.
+priv fn epub_package_path(archive: zip.Archive) -> str fails { PartError } {
+    let doc = archive_xml(archive, "META-INF/container.xml", "container")?
+    let path = ""
+    while doc.next()? is .Some(token) {
+        let buf = doc.scanner.buffer()
+        if token.kind is .StartTag && token.named(buf, "rootfile") && path.is_empty() {
+            let media = attr_str(token, buf, "media-type")
+            if media.is_empty() || media == "application/oebps-package+xml" {
+                path = attr_str(token, buf, "full-path")
+            }
         }
     }
-    Option.None
+    if path.is_empty() { fail PartError { msg: "no package rootfile in META-INF/container.xml" } }
+    path
 }
 
-fn epub_meta_value(data: [u8], local_name: str) -> str {
-    let sc = xml.Scanner.new()
-    sc.push(data)
-    sc.finish()
-    let out = std.bytes.Bytes.new()
-    let in_el = false
-    let done = false
-    while !done {
-        match xml_step(mut sc) {
-            .Token { token } => {
-                let kind = token.kind
-                let buf = sc.buffer()
-                if kind is .Text {
-                    if in_el { out.push_str(xml_text_str(token, buf)) }
-                } else if kind is .StartTag || kind is .EmptyTag {
-                    if token.named(buf, local_name) { in_el = !(kind is .EmptyTag) }
-                } else if kind is .EndTag {
-                    if token.named(buf, local_name) && in_el {
-                        return collapse_ws(out.to_str() ?? "")
-                    }
-                }
-            },
-            .NeedMore => { },
-            .Eof => { done = true },
-        }
-    }
-    collapse_ws(out.to_str() ?? "")
+// Resolve a URL reference in ZIP member space only. Split query/fragment
+// before decoding, since encoded '#' and '?' can be part of the member name.
+priv fn epub_target(dir: str, href: str) -> Option<str> {
+    let end = std.bytes.find_byte2(href, 0, href.len(), '?', '#')
+    if end == 0 { return .None }
+    let decoded = ""
+    std.enc.push_percent_decode(mut decoded, href[0..end]) catch { std.Malformed { .. } => return .None }
+    if decoded.starts_with("//") || decoded.contains("\\") || decoded.contains(":") || decoded.contains("\u{0}") { return .None }
+    let member = if decoded.starts_with("/") { decoded[1..decoded.len()].clone() } else { path_join(dir, decoded) }
+    let path = normalize_path(member)
+    if path == "." || path == ".." || path.starts_with("../") || path.starts_with("/") { return .None }
+    .Some(path)
 }
 
-fn epub_manifest(data: [u8]) -> Vec<(str, str)> {
-    let items = Vec.new<(str, str)>()
-    let sc = xml.Scanner.new()
-    sc.push(data)
-    sc.finish()
-    let done = false
-    while !done {
-        match xml_step(mut sc) {
-            .Token { token } => {
-                let kind = token.kind
-                let buf = sc.buffer()
-                if (kind is .StartTag || kind is .EmptyTag) && token.named(buf, "item") {
-                    let id = attr_str(token, buf, "id")
-                    let href = attr_str(token, buf, "href")
-                    if !id.is_empty() && !href.is_empty() { items.push((id, href)) }
-                }
-            },
-            .NeedMore => { },
-            .Eof => { done = true },
-        }
-    }
-    items
+priv struct Epub {
+    title: str = ""
+    author: str = ""
+    documents: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    manifest: Vec<str> = []
+    spine: Vec<str> = []
 }
 
-fn epub_spine(data: [u8]) -> Vec<str> {
-    let refs = Vec.new<str>()
-    let sc = xml.Scanner.new()
-    sc.push(data)
-    sc.finish()
-    let done = false
-    while !done {
-        match xml_step(mut sc) {
-            .Token { token } => {
-                let kind = token.kind
-                let buf = sc.buffer()
-                if (kind is .StartTag || kind is .EmptyTag) && token.named(buf, "itemref") {
-                    let idref = attr_str(token, buf, "idref")
-                    if !idref.is_empty() { refs.push(idref) }
-                }
-            },
-            .NeedMore => { },
-            .Eof => { done = true },
+priv fn epub_package(archive: zip.Archive) -> Epub fails { PartError } {
+    let path = epub_package_path(archive)?
+    let dir = dir_name(path)
+    let doc = archive_xml(archive, path, "package")?
+    let book = Epub {}
+    let section = ""
+    let field = ""
+    let text = ""
+    while doc.next()? is .Some(token) {
+        let buf = doc.scanner.buffer()
+        if token.kind is .Text || token.kind is .Cdata {
+            if !field.is_empty() { text.push(xml_text_str(token, buf)) }
+            continue
+        }
+        if token.kind is .EndTag {
+            if !field.is_empty() && token.named(buf, field) {
+                let value = collapse_ws(std.mem.take(mut text))
+                if field == "title" { book.title = value } else { book.author = value }
+                field = ""
+            }
+            if token.named(buf, section) { section = "" }
+            continue
+        }
+        if token.named(buf, "metadata") { section = "metadata" }
+        else if token.named(buf, "manifest") { section = "manifest" }
+        else if token.named(buf, "spine") { section = "spine" }
+        else if section == "metadata" && field.is_empty() {
+            if token.named(buf, "title") && book.title.is_empty() { field = "title" }
+            if token.named(buf, "creator") && book.author.is_empty() { field = "creator" }
+        } else if section == "manifest" && token.named(buf, "item") {
+            let id = attr_str(token, buf, "id")
+            let .Some(target) = epub_target(dir, attr_str(token, buf, "href")) else { continue }
+            let media = ascii_lower(trim_ws(attr_str(token, buf, "media-type")))
+            if media.is_empty() {
+                if !(ext_kind(ext_lower(target)) is .Some(.Html)) { continue }
+            } else if media != "application/xhtml+xml" && media != "text/html" { continue }
+            if id.is_empty() { continue }
+            if book.documents.contains(id) { fail PartError { msg: "duplicate manifest id in $path" } }
+            if book.manifest.len() >= zip.DEFAULT_MAX_ENTRIES { fail PartError { msg: "too many EPUB documents in $path" } }
+            book.manifest.push(id.clone())
+            book.documents.insert(id, target)
+        } else if section == "spine" && token.named(buf, "itemref") {
+            if book.spine.len() >= zip.DEFAULT_MAX_ENTRIES { fail PartError { msg: "too many EPUB spine entries in $path" } }
+            book.spine.push(attr_str(token, buf, "idref"))
         }
     }
-    refs
+    book
+}
+
+priv fn read_epub(path: str, archive: zip.Archive) -> Attempt fails { PartError } {
+    let book = epub_package(archive)?
+    let title = if book.title.is_empty() { file_stem(path) } else { book.title }
+    let parts: Vec<str> = ["# ${markdown_text(title)}"]
+    let warnings: Vec<str> = []
+    let extra: Vec<(str, str)> = []
+    if !book.author.is_empty() {
+        parts.push("_by ${markdown_text(book.author)}_")
+        extra.push(("author", book.author))
+    }
+
+    let chapters: u64 = 0
+    let referenced = std.BTreeSet.new<str>()
+    let seen = std.BTreeSet.new<str>()
+    for fallback in [false, true] {
+        if fallback {
+            if chapters > 0 { break }
+            warnings.push("EPUB spine has no readable documents; using manifest order")
+        }
+        let ids = if fallback { book.manifest.view_of() } else { book.spine.view_of() }
+        for id in ids {
+            if !referenced.insert(id.clone()) { continue }
+            let .Some(target) = book.documents.get_view(id) else {
+                warnings.push("invalid EPUB spine reference: $id")
+                continue
+            }
+            // Repeated references cannot repeatedly inflate the same member.
+            if !seen.insert(target.to_owned()) { continue }
+            let raw = archive.bytes(target, zip.Options.default()) catch {
+                e => {
+                    warnings.push("cannot read EPUB chapter $target ($e)")
+                    continue
+                },
+            }
+            let text = decode_text(raw, mut warnings)
+            let md = html_to_markdown_opts(text, 1, false)
+            if !md.is_empty() {
+                parts.push(md)
+                chapters += 1
+            }
+        }
+    }
+    if chapters == 0 { fail PartError { msg: "no readable chapters found" } }
+    let markdown = "${std.text.join(parts, "\n\n")}\n"
+    let words = word_count(markdown)
+    .Ok { e: Extracted { markdown, engine: "epub", pages: .Some(chapters), word_count: words, warnings, extra } }
 }
 
 pub fn extract_epub(path: str, data: [u8]) -> Attempt {
-    if zip_bytes(data) is .None {
-        return Attempt.Failed { msg: "invalid EPUB: ${base_name(path)} is not a zip archive" }
+    let archive = zip.Archive.from_bytes(data) catch {
+        e => return .Failed { msg: "invalid EPUB archive ${base_name(path)} ($e)" }
     }
-    let container = match read_zip_entry(data, "META-INF/container.xml") {
-        .Some(b) => b,
-        .None => return Attempt.Failed { msg: "invalid EPUB: META-INF/container.xml missing" },
+    read_epub(path, archive) catch {
+        PartError { msg } => .Failed { msg: "invalid EPUB ${base_name(path)}: $msg" }
     }
-    let opf_path = match epub_attr_value(container.view_of(), "rootfile", "full-path") {
-        .Some(p) => p,
-        .None => return Attempt.Failed { msg: "invalid EPUB: no rootfile in container.xml" },
-    }
-    let opf = match read_zip_entry(data, opf_path.clone()) {
-        .Some(b) => b,
-        .None => return Attempt.Failed { msg: "invalid EPUB: package document $opf_path missing" },
-    }
-    let opf_dir = dir_name(opf_path.clone())
-    let title0 = epub_meta_value(opf.view_of(), "title")
-    let title = if title0.is_empty() { file_stem(path) } else { title0 }
-    let author = epub_meta_value(opf.view_of(), "creator")
-    let manifest = epub_manifest(opf.view_of())
-    let spine = epub_spine(opf.view_of())
-
-    let warnings = Vec.new<str>()
-    let chapters = Vec.new<str>()
-    let chapter_count: u64 = 0
-
-    // Walk spine references in order.
-    for idref in spine {
-        let mut_href = ""
-        for pair in manifest {
-            let (id, href) = pair
-            if id == idref { mut_href = href.clone() }
-        }
-        if mut_href.is_empty() {
-            warnings.push("invalid EPUB spine reference: $idref".clone())
-            continue
-        }
-        let target = if mut_href.starts_with("/") { mut_href[1..mut_href.len()].clone() } else { normalize_path("$opf_dir/$mut_href") }
-        let raw = match read_zip_entry(data, target) {
-            .Some(b) => b,
-            .None => { warnings.push("missing EPUB chapter: $mut_href".clone()); continue },
-        }
-        let text = std.text.from_utf8_lossy(raw.view_of())
-        let md = html_to_markdown_opts(text, 1, false)
-        let trimmed = trim_ws(md)
-        if !trimmed.is_empty() {
-            chapters.push(trimmed)
-            chapter_count = chapter_count + 1
-        }
-    }
-    if chapter_count == 0 {
-        warnings.push("EPUB spine has no readable documents; using manifest order".clone())
-        for pair in manifest {
-            let (id, href) = pair
-            let _ = id
-            if !(href.ends_with(".xhtml") || href.ends_with(".html") || href.ends_with(".htm")) { continue }
-            let target = if href.starts_with("/") { href[1..href.len()].clone() } else { normalize_path("$opf_dir/$href") }
-            let raw = match read_zip_entry(data, target.clone()) {
-                .Some(b) => b,
-                .None => continue,
-            }
-            let text = std.text.from_utf8_lossy(raw.view_of())
-            let md = html_to_markdown_opts(text, 1, false)
-            let trimmed = trim_ws(md)
-            if !trimmed.is_empty() {
-                chapters.push(trimmed)
-                chapter_count = chapter_count + 1
-            }
-        }
-    }
-    if chapter_count == 0 {
-        return Attempt.Failed { msg: "no readable chapters found in ${base_name(path)}" }
-    }
-    let parts = Vec.new<str>()
-    parts.push("# $title")
-    if !author.is_empty() { parts.push("_by ${author}_".clone()) }
-    for c in chapters { parts.push(c.clone()) }
-    let md = std.text.join(parts, "\n\n")
-    let out = "${trim_ws(md)}\n"
-    let extra = Vec.new<(str, str)>()
-    if !author.is_empty() { extra.push(("author".clone(), author.clone())) }
-    Attempt.Ok { e: Extracted { markdown: out.clone(), engine: "epub".clone(), pages: Option.Some(chapter_count), word_count: word_count(out), warnings: warnings, extra: extra } }
 }

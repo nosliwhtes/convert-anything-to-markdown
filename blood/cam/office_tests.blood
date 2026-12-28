@@ -1,0 +1,117 @@
+namespace cam
+
+// Use generated ZIP parts to exercise the complete native engines, including
+// relationships and error propagation through Attempt.
+priv fn sample_workbook(rows: str) -> Vec<u8> fails { zip.Error } {
+    let manifest = r#"<workbook><sheets><sheet name="Table" r:id="r1"/></sheets></workbook>"#
+    let rels = r#"<Relationships><Relationship Id="r1" Target="/xl/worksheets/data.xml"/></Relationships>"#
+    let shared = r#"<sst><si/><si><r><t>01</t></r><r><t>2.0</t></r><rPh><t>skip</t></rPh></si></sst>"#
+    zip_of([
+        ("xl/workbook.xml", manifest),
+        ("xl/_rels/workbook.xml.rels", rels),
+        ("xl/sharedStrings.xml", shared),
+        ("xl/worksheets/data.xml", "<worksheet><sheetData>$rows</sheetData></worksheet>"),
+    ])?
+}
+
+test "xlsx resets implicit columns and preserves numeric-looking strings and uncached formulas" {
+    let row1 = r#"<row><c t="s"><v>1</v></c><c t="inlineStr"><is><t>7.0</t></is></c><c><f>2+2</f></c></row>"#
+    let row2 = r#"<row><c t="b"><v>true</v></c><c/><c><f>9+3</f><v>12.0</v></c></row>"#
+    let row3 = r#"<row r="4"><c r="B4" t="str"><v>3.0</v></c><c t="b"><v>0</v></c></row>"#
+    let data = sample_workbook("$row1$row2$row3")?
+    let .Ok { e } = extract_xlsx("test.xlsx", data) else { assert false; return }
+    assert e.markdown == "## Table\n\n| 012.0 | 7.0 | =2+2 |\n| --- | --- | --- |\n| TRUE |  | 12 |\n|  |  |  |\n|  | 3.0 | FALSE |\n"
+}
+
+test "xlsx rejects malformed sparse references and repeated huge rectangles before allocation" {
+    for row in [
+        r#"<row><c r="ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ1"/></row>"#,
+        r#"<row><c r="B0"/></row>"#,
+        r#"<row r="18446744073709551615"><c/></row>"#,
+        r#"<row r="1048576"><c r="XFD1048576"><v>1</v></c></row>"#,
+        r#"<row><c r="B1"/><c r="B1"/></row>"#,
+        r#"<row><c t="s"><v>999</v></c></row>"#,
+        r#"<row><c t="s"><v>oops</v></c></row>"#,
+        r#"<row><c t="b"><v>2</v></c></row>"#,
+    ] {
+        let data = sample_workbook(row)?
+        assert extract_xlsx("test.xlsx", data) is .Failed { .. }
+    }
+}
+
+test "xlsx refuses missing parts and external relationship targets instead of claiming an empty sheet" {
+    let wb = r#"<workbook><sheets><sheet name="Data" r:id="r1"/></sheets></workbook>"#
+    for rel in [
+        r#"<Relationship Id="r1" Target="worksheets/missing.xml"/>"#,
+        r#"<Relationship Id="r1" TargetMode="External" Target="worksheets/sheet1.xml"/>"#,
+        r#"<Relationship Id="r2" Target="worksheets/sheet1.xml"/>"#,
+    ] {
+        let data = zip_of([
+            ("xl/workbook.xml", wb.clone()),
+            ("xl/_rels/workbook.xml.rels", "<Relationships>$rel</Relationships>"),
+            ("xl/worksheets/sheet1.xml", "<worksheet/>"),
+        ])?
+        assert extract_xlsx("test.xlsx", data) is .Failed { .. }
+    }
+}
+
+test "ods preserves covered empty and repeated cells and keeps display text over stored values" {
+    let row = r#"<table-row number-rows-repeated="2"><table-cell value="42"/><covered-table-cell/><table-cell number-columns-repeated="2"/><table-cell value="0.5" number-columns-repeated="2"><p>50%</p></table-cell></table-row>"#
+    let blank = r#"<table-row number-rows-repeated="1048574"><table-cell number-columns-repeated="16384"/></table-row>"#
+    let xml = "<document-content><table name='Data'>$row$blank</table></document-content>"
+    let data = zip_of([("content.xml", xml)])?
+    let .Ok { e } = extract_odf("test.ods", data, .Ods) else { assert false; return }
+    assert e.markdown == "## Data\n\n| 42 |  |  |  | 50% | 50% |\n| --- | --- | --- | --- | --- | --- |\n| 42 |  |  |  | 50% | 50% |\n"
+}
+
+test "ods bounds repeated data and rejects invalid repeat counts" {
+    for repeat in ["0", "not-a-number", "1048576", "18446744073709551616"] {
+        let row = "<table-row number-rows-repeated='$repeat'><table-cell number-columns-repeated='8' value='1'/></table-row>"
+        let data = zip_of([("content.xml", "<document-content><table>$row</table></document-content>")])?
+        assert extract_odf("test.ods", data, .Ods) is .Failed { .. }
+    }
+}
+
+test "odt resets empty headings and retains list items and CDATA without decoding entities twice" {
+    let xml = "<document-content><h outline-level='3'/><p>Normal</p><list-item><p><![CDATA[tea &amp; coffee]]></p></list-item></document-content>"
+    let data = zip_of([("content.xml", xml)])?
+    let .Ok { e } = extract_odf("test.odt", data, .Odt) else { assert false; return }
+    assert e.markdown == "Normal\n\n- tea &amp;amp; coffee\n"
+}
+
+test "pptx obeys presentation order, ignores orphan slides, and follows notes relationships" {
+    let manifest = r#"<p:presentation><p:sldIdLst><p:sldId id="320" r:id="B"/><p:sldId id="256" r:id="A"/></p:sldIdLst><p:extLst><p14:sldIdLst><p14:sldId id="256"/></p14:sldIdLst></p:extLst></p:presentation>"#
+    let rels = r#"<Relationships><Relationship Id="A" Target="slides/slide1.xml"/><Relationship Id="B" Target="slides/slide10.xml"/></Relationships>"#
+    let notes_rel = r#"<Relationships><Relationship Id="C" Type="x/notesSlide" Target="../notesSlides/notesSlide7.xml"/></Relationships>"#
+    let notes = r#"<p:notes><p:sp><p:ph type="sldNum"/><a:p><a:t>99</a:t></a:p></p:sp><p:sp><a:p><a:t>123</a:t></a:p></p:sp></p:notes>"#
+    let data = zip_of([
+        ("ppt/presentation.xml", manifest),
+        ("ppt/_rels/presentation.xml.rels", rels),
+        ("ppt/slides/slide1.xml", "<p:sld><a:p><a:t>Second</a:t></a:p></p:sld>"),
+        ("ppt/slides/slide10.xml", "<p:sld><a:p><a:t>First</a:t></a:p></p:sld>"),
+        ("ppt/slides/slide3.xml", "<p:sld/>"),
+        ("ppt/slides/_rels/slide10.xml.rels", notes_rel),
+        ("ppt/notesSlides/notesSlide7.xml", notes),
+    ])?
+    let .Ok { e } = extract_pptx("test.pptx", data) else { assert false; return }
+    assert e.pages == .Some(2)
+    assert e.markdown == "## Slide 1\n\nFirst\n\n**Notes:** 123\n\n---\n\n## Slide 2\n\nSecond\n"
+}
+
+test "docx preserves list items and merged, nested, and empty table cells" {
+    let list = "<p><pPr><numPr><numId val='1'/></numPr></pPr><r><t>Title</t></r></p>"
+    let nested = "<tbl><tr><tc><p><r><t>Inner</t></r></p></tc></tr></tbl>"
+    let row = "<tr><tc/><tc><tcPr><gridSpan val='2'/></tcPr><p><r><t>Outer</t></r></p>$nested</tc><tc><p><r><t>End</t></r></p></tc></tr>"
+    let data = zip_of([("word/document.xml", "<document><body>$list<tbl>$row</tbl></body></document>")])?
+    let .Ok { e } = extract_docx("test.docx", data) else { assert false; return }
+    assert e.markdown == "- Title\n\n|  | Outer Inner |  | End |\n| --- | --- | --- | --- |\n"
+}
+
+test "office XML rejects malformed trailing content and incomplete or mismatched elements" {
+    for tail in ["", "<bad", "</other>", "</document>extra", "</document><document/>", "<p x='1' x='2'/></document>"] {
+        let data = zip_of([("word/document.xml", "<document><p><t>Looks good</t></p>$tail")])?
+        assert extract_docx("test.docx", data) is .Failed { .. }
+    }
+    let invalid = zip_of([("ppt/slides/slide1.xml", "<p:sld><a:p></p:sld>")])?
+    assert extract_pptx("test.pptx", invalid) is .Failed { .. }
+}

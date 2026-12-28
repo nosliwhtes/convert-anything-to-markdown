@@ -1,0 +1,207 @@
+namespace cam
+
+test "CLI parses real file names and rejects missing option values" {
+    let opts = parse_cli(["--json", "a=b.txt", "--output-dir=a=b", "--", "--help"])
+    assert opts.error.is_none()
+    assert opts.output_dir == .Some("a=b")
+    assert opts.paths.len() == 2
+    assert opts.paths[0] == "a=b.txt" && opts.paths[1] == "--help"
+    assert parse_cli(["-o", "--dry-run", "x.md"]).error.is_some()
+    assert parse_cli(["--engine="]).error.is_some()
+}
+
+test "Unicode globs and repeated stars do not split strings or recursively backtrack" {
+    assert glob_match("?.txt", "é.txt")
+    assert glob_match("[α-ω]??.md", "σ😀茶.md")
+    assert !glob_match("??.txt", "é.txt")
+    assert glob_match("[!α-ω]??.md", "茶😀茶.md")
+    assert glob_match("*.文[件]", "报告.文件")
+    assert !glob_match("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", std.text.repeat("a", 512))
+}
+
+test "Unicode output names and provenance survive character boundaries" {
+    let long = std.text.repeat("茶", 80)
+    let name = safe_stem("$long.txt")
+    assert name.len() == 198
+    assert name == std.text.repeat("茶", 66)
+    assert word_count("a\u{a0}b\u{3000}c") == 3
+    assert yaml_scalar("null") == "\"null\""
+    assert yaml_scalar("str:") == "\"str:\""
+    assert yaml_scalar("abc\n---\nextra: injected") == "\"abc\\n---\\nextra: injected\""
+    assert !yaml_scalar("abc\u{01}").contains("\u{01}")
+}
+
+test "full ZIP detection distinguishes OpenDocument EPUB and unrelated mimetypes" {
+    let entries: Vec<(str, str)> = [("mimetype", "application/vnd.oasis.opendocument.spreadsheet")]
+    for n in 0..12 { entries.push(("part$n", "example")) }
+    let bytes = zip_of(entries) ?? []
+    assert bytes.len() > 512
+    assert detect_bytes("book", bytes) == .Ods
+    let other = zip_of([("mimetype", "application/other")]) ?? []
+    assert detect_bytes("book", other) == .Unknown
+    let book = zip_of([("mimetype", "application/epub+zip")]) ?? []
+    assert detect_bytes("book", book) == .Epub
+    assert detect_bytes("data", "RIFF\u{0}\u{0}\u{0}\u{0}WAVE") == .Unknown
+    assert detect_bytes("image", "RIFF\u{0}\u{0}\u{0}\u{0}WEBP") == .Image
+    assert detect_bytes("page", "\u{feff}  <!doctype HTML><title>A</title>") == .Html
+    assert detect_bytes("card", "BEGIN:VCARD\r\nVERSION:3.0") == .Vcf
+    assert detect_bytes("binary", [255, 128, 128, 128, 128, 128]) == .Unknown
+}
+
+test "only explicitly requested external engines are eligible" {
+    let warnings: Vec<str> = []
+    let opts = default_opts()
+    assert enabled_engines(.Image, opts, mut warnings).is_empty()
+    let native = enabled_engines(.PdfText, opts, mut warnings)
+    assert native.len() == 1 && native[0] == "pdf"
+    opts.engine = .Some("pandoc")
+    let rtf = enabled_engines(.Rtf, opts, mut warnings)
+    assert rtf.len() == 2 && rtf[0] == "pandoc" && rtf[1] == "rtf"
+    assert enabled_engines(.Image, opts, mut warnings).is_empty()
+    opts.allow_helpers = true
+    assert enabled_engines(.PdfText, opts, mut warnings).len() == 3
+}
+
+fn run_cli_case(args: [str]) -> (u8, str, str) needs { std.sys.Host } {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        for arg in args { std.sys.Env.Test.push_arg(arg) }
+        let code = run_cli() ?? 99
+        (code, std.sys.Stdio.Capture.stdout_text() ?? "", std.sys.Stdio.Capture.stderr_text() ?? "")
+    }
+}
+
+test "CLI preview predicts batch collisions and makes no directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cam-preview") ?? { assert false; return }
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let a = "$root/sample.txt"
+        let b = "$root/sample.csv"
+        let dir = "$root/outputs"
+        std.sys.write_text(a, "A\n") ?? { assert false; return }
+        std.sys.write_text(b, "a,b\n1,2\n") ?? { assert false; return }
+        let (preview, json, _) = run_cli_case(["--json", "-o", dir.clone(), "--dry-run", a.clone(), b.clone(), a.clone()])
+        assert preview == 0
+        assert !(std.sys.Fs.exists(dir) ?? true)
+        assert json.contains("\"total\": 2")
+        assert json.contains("/sample.md\"") && json.contains("/sample (1).md\"")
+        let (real, actual, _) = run_cli_case(["--json", "-o", dir.clone(), a.clone(), b])
+        assert real == 0 && actual.contains("/sample (1).md\"")
+        assert (std.sys.Fs.read_text("$dir/sample.md") ?? "").contains("engine: plaintext")
+        assert (std.sys.Fs.read_text("$dir/sample (1).md") ?? "").contains("| 1 | 2 |")
+        let (over, plan, _) = run_cli_case(["--json", "--overwrite", "--dry-run", "-o", dir, a])
+        assert over == 0 && plan.contains("/sample.md\"")
+    }
+}
+
+test "CLI recursive file discovery skips hidden trees and deduplicates glob matches" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cam-glob") ?? { assert false; return }
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        for dir in ["a", "a/node_modules", ".git"] {
+            std.sys.Fs.make_dir_all("$root/$dir") ?? { assert false; return }
+            std.sys.write_text("$root/$dir/test.txt", "hi") ?? { assert false; return }
+        }
+        std.sys.write_text("$root/.secret.txt", "hi") ?? { assert false; return }
+        let (code, json, err) = run_cli_case(["--json", "--dry-run", "-r", root.clone(), "$root/**/*.txt", "$root/x*.md"])
+        assert code == 1 && json.contains("\"succeeded\": 1") && json.contains("\"failed\": 1")
+        assert err.contains("not found:")
+        assert (try std.json.format_pretty(json)).is_ok()
+        let (empty, _, msg) = run_cli_case(["-r", "$root/.git/nonexistent"])
+        assert empty == 2 && msg.contains("not found:")
+    }
+}
+
+test "CLI overwrite protects all batch inputs and failed writes keep diagnostics" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cam-source") ?? { assert false; return }
+        defer { tmp.close_quiet() }
+        let dir = tmp.path()
+        let src = "$dir/source.md"
+        let txt = "$dir/source.txt"
+        std.sys.write_text(src, "original") ?? { assert false; return }
+        std.sys.write_text(txt, "different") ?? { assert false; return }
+        let (rc, json, _) = run_cli_case(["--json", "--overwrite", "-o", dir, txt.clone(), src.clone()])
+        assert rc == 2 && json.contains("refusing to overwrite input")
+        assert (std.sys.Fs.read_text(src) ?? "") == "original"
+        let (failed, res, _) = run_cli_case(["--json", "-o", src.clone(), txt])
+        assert failed == 2 && res.contains("\"output\": null")
+        assert res.contains("\"engine\": \"plaintext\"")
+        assert (std.sys.Fs.read_text(src) ?? "") == "original"
+    }
+}
+
+test "CLI distinguishes scans from short PDFs and never falls back by default" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cam-pdf") ?? { assert false; return }
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        std.sys.Fs.write("$root/scan.pdf", fixture_pdf("q Q", "")) ?? { assert false; return }
+        std.sys.Fs.write("$root/text.pdf", fixture_pdf("BT /F1 12 Tf (OK) Tj ET", "")) ?? { assert false; return }
+        let (rc, json, _) = run_cli_case(["--json", "-o", root.clone(), "$root/*.pdf"])
+        assert rc == 1 && json.contains("\"kind\": \"pdf_scanned\"") && json.contains("\"kind\": \"pdf_text\"")
+        assert json.contains("--allow-helpers")
+        assert !json.contains("anydoc") && !json.contains("pdf_ocr")
+        assert !(std.sys.Fs.exists("$root/scan.md") ?? true)
+        assert (std.sys.Fs.read_text("$root/text.md") ?? "").ends_with("\nOK\n")
+    }
+}
+
+test "CLI reruns prune nested output directories without hiding explicit documents" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cam-rerun") ?? { assert false; return }
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir = "$root/out"
+        std.sys.Fs.make_dir_all("$root/in") ?? { assert false; return }
+        std.sys.write_text("$root/in/x.txt", "Source") ?? { assert false; return }
+        std.sys.write_text("$root/y.txt", "Another") ?? { assert false; return }
+        for _ in 0..2 {
+            let (rc, json, _) = run_cli_case(["--json", "-r", "--overwrite", "-o", dir.clone(), root.clone()])
+            assert rc == 0 && json.contains("\"total\": 2")
+        }
+        let (code, res, _) = run_cli_case(["--json", "--dry-run", "-o", dir.clone(), "$root/*/**/*.txt", "$dir/x.md"])
+        assert code == 0 && res.contains("\"total\": 2")
+        let (bad, _, _) = run_cli_case(["--dry-run", "-r", ""])
+        assert bad == 2
+        let (blocked, _, _) = run_cli_case(["--dry-run", "-o", "$root/y.txt", "$root/in/x.txt"])
+        assert blocked == 2
+    }
+}
+
+test "CLI overwrite never loses Unicode filename variants" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cam-alias") ?? { assert false; return }
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("$root/a") ?? { assert false; return }
+        std.sys.Fs.make_dir_all("$root/b") ?? { assert false; return }
+        std.sys.write_text("$root/a/Été.txt", "first") ?? { assert false; return }
+        std.sys.write_text("$root/b/été.txt", "second") ?? { assert false; return }
+        let (code, _, _) = run_cli_case(["--overwrite", "-r", "-o", "$root/out", root.clone()])
+        assert code == 0
+        let files = std.sys.Fs.list("$root/out") ?? []
+        assert files.len() == 2
+        let contents = ""
+        for file in files { contents.push(std.sys.Fs.read_text("$root/out/${file.name}") ?? "") }
+        assert contents.contains("first") && contents.contains("second")
+    }
+}
+
+test "CLI missing tools produce an honest fallback chain and deps rejects typos" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cam-missing") ?? { assert false; return }
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        std.sys.Fs.write("$root/scan.pdf", fixture_pdf("q Q", "")) ?? { assert false; return }
+        let (rc, json, _) = run_cli_case(["--json", "--allow-helpers", "--dry-run", "$root/scan.pdf"])
+        assert rc == 2
+        assert json.contains("pdf_ocr unavailable") && json.contains("anydoc unavailable")
+        assert (json.find("pdf_ocr") ?? 99999) < (json.find("anydoc") ?? 0)
+        let (unknown, _, _) = run_cli_case(["--engine", "imaginary", "$root/scan.pdf"])
+        assert unknown == 2
+        let (deps, _, _) = run_cli_case(["deps", "--instal"])
+        assert deps == 2
+    }
+}

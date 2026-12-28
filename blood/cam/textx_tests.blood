@@ -1,0 +1,55 @@
+namespace cam
+
+test "text snapshots normalize line endings and fence untrusted backticks" {
+    let plain = extract_plaintext("old.txt", "\u{feff}abc\r\n```\rd")
+    let .Ok { e } = plain else { assert false; return }
+    assert e.markdown == "# old\n\n````\nabc\n```\nd\n````\n"
+    assert e.warnings.is_empty()
+    let .Ok { e: md } = extract_markdown("old.md", "\u{feff}# title\r\n\r\nText\r") else { assert false; return }
+    assert md.markdown == "# title\n\nText\n"
+}
+
+test "BOM selects UTF16 byte order and invalid encodings warn" {
+    let warnings: Vec<str> = []
+    assert decode_text([255, 254, 65, 0, 61, 216, 0, 222], mut warnings) == "A😀"
+    assert decode_text([254, 255, 0, 65, 216, 61, 222, 0], mut warnings) == "A😀"
+    assert warnings.is_empty()
+    assert decode_text([255, 254, 65], mut warnings) == "�"
+    assert decode_text([254, 255, 216, 61], mut warnings) == "�"
+    assert decode_text([147, 65, 148, 128], mut warnings) == "“A”€"
+    assert warnings.len() == 3
+}
+
+test "UTF32 BOM takes precedence over the shared UTF16 prefix" {
+    let warnings: Vec<str> = []
+    assert decode_text([255, 254, 0, 0, 0, 246, 1, 0], mut warnings) == "😀"
+    assert decode_text([0, 0, 254, 255, 0, 1, 246, 0], mut warnings) == "😀"
+    assert warnings.is_empty()
+    assert decode_text([0, 0, 254, 255, 0, 0, 216, 0, 65], mut warnings) == "��"
+    assert warnings.len() == 1
+}
+
+test "rtf restores state after ignored destinations and exposes field results" {
+    let raw = r"{\rtf1\ansi{\*\generator gen;}A{\field{\*\fldinst HYPERLINK hidden}{\fldrslt Visible}}B\~C\_D}"
+    assert rtf_to_text(raw) == "AVisibleB C-D"
+    assert rtf_to_text(r"{\rtf1 a{\pict\bin3 }{} }b}") == "ab"
+    assert rtf_to_text(r"{\rtf1 a\par\par\par b}") == "a\n\nb"
+}
+
+test "rtf decodes signed surrogate pairs and Windows hex escapes" {
+    assert rtf_to_text(r"{\rtf1 \'93Caf\'e9\'94 \'80 \u-10179?\u-8704?}") == "“Café” € 😀"
+    assert rtf_to_text(r"{\rtf1\ansi\uc2\u945??{\uc0\u946}\u947\'3f?X}") == "αβγX"
+    assert rtf_to_text(r"{\rtf1\u-1?}") == "\u{ffff}"
+}
+
+test "rtf rejects truncation invalid escapes and malformed control numbers" {
+    for raw in [r"plain text", r"{\rtf1 Hello", r"{\rtf1\bin6 ab}", r"{\rtf1\'xx}", r"{\rtf1\u-999999999999999999999?}", r"{\rtf1{\pict hidden}}"] {
+        assert extract_rtf_strip("bad.rtf", raw) is .Failed { .. }
+    }
+}
+
+test "rtf warns on unsupported code page and keeps HTML and links literal" {
+    let .Ok { e } = extract_rtf_strip("a.rtf", r"{\rtf1\ansicpg932 <x>[label](/url)}") else { assert false; return }
+    assert e.warnings.len() == 1
+    assert e.markdown == "# a\n\n&lt;x&gt;\\[label\\](/url)\n"
+}
