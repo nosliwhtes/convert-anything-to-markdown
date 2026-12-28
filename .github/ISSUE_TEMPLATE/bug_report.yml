@@ -41,7 +41,7 @@ body:
     id: converter
     attributes:
       label: Converter version (cam --version)
-      placeholder: e.g. 2.2.0-dev
+      placeholder: e.g. 2.2.0
     validations:
       required: true
   - type: textarea

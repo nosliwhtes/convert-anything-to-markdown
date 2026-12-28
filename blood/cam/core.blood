@@ -3,7 +3,7 @@ namespace cam
 // Core types and pure text/path helpers for the Blood rewrite of
 // convert-anything-md. No I/O lives here.
 
-pub const VERSION: str = "2.2.0-dev"
+pub const VERSION: str = "2.2.0"
 pub const TOOL: str = "convert-anything-md"
 
 @derive(Copy, Eq, Show)

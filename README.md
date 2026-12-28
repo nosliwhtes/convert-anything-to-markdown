@@ -5,10 +5,18 @@ written in [Blood](https://github.com/anomalyco/blood) and runs offline in one
 native executable. It reads files, writes Markdown, and reports what happened
 for every input. It needs no Python environment, external converter or API key.
 
-**This branch is 2.2.0-dev.** Build from source for the changes below.
-The [published 2.1.0 assets](https://github.com/nosliwhtes/convert-anything-to-markdown/releases/tag/v2.1.0)
-contain the older 2.0.0 engine. If you previously relied on automatic external
-fallbacks, add `--allow-helpers` to your conversion command.
+Download [v2.2.0](https://github.com/nosliwhtes/convert-anything-to-markdown/releases/tag/v2.2.0)
+for Linux x64, macOS Apple Silicon or macOS Intel. Download `SHA256SUMS`
+alongside the binary and verify it before installing. If you previously relied
+on automatic external fallbacks, add `--allow-helpers` to your command.
+
+```sh
+# Change the filename for cam-macos-x64 or cam-linux-x64.
+asset=cam-macos-arm64
+grep "  $asset$" SHA256SUMS | shasum -a 256 -c - &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m 0755 "$asset" "$HOME/.local/bin/cam"
+```
 
 ## Build and run
 
@@ -119,7 +127,7 @@ anything.
 ```json
 {
   "tool": "convert-anything-md",
-  "version": "2.2.0-dev",
+  "version": "2.2.0",
   "output_dir": "/tmp/md",
   "summary": { "total": 1, "succeeded": 1, "failed": 0 },
   "results": [{
