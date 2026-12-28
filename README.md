@@ -32,6 +32,31 @@ ln -sf ~/.local/bin/convert-anything-md ~/.local/bin/cam
 cam --version
 ```
 
+macOS Apple Silicon (arm64):
+
+```bash
+curl -LO https://github.com/nosliwhtes/convert-anything-to-markdown/releases/latest/download/cam-macos-arm64
+curl -LO https://github.com/nosliwhtes/convert-anything-to-markdown/releases/latest/download/SHA256SUMS
+grep ' cam-macos-arm64$' SHA256SUMS | shasum -a 256 -c -
+install -m 0755 cam-macos-arm64 ~/.local/bin/convert-anything-md
+ln -sf ~/.local/bin/convert-anything-md ~/.local/bin/cam
+cam --version
+```
+
+macOS Intel (x86_64):
+
+```bash
+curl -LO https://github.com/nosliwhtes/convert-anything-to-markdown/releases/latest/download/cam-macos-x64
+curl -LO https://github.com/nosliwhtes/convert-anything-to-markdown/releases/latest/download/SHA256SUMS
+grep ' cam-macos-x64$' SHA256SUMS | shasum -a 256 -c -
+install -m 0755 cam-macos-x64 ~/.local/bin/convert-anything-md
+ln -sf ~/.local/bin/convert-anything-md ~/.local/bin/cam
+cam --version
+```
+
+If Gatekeeper blocks a downloaded binary, run `xattr -dr com.apple.quarantine
+~/Downloads/cam-macos-arm64` (or the x64 file) before installing.
+
 Build from source with the Blood toolchain (`blood new`/`blood build`):
 
 ```bash
