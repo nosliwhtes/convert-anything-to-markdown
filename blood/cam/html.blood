@@ -1,0 +1,540 @@
+namespace cam
+
+// Pure-Blood HTML to Markdown converter. Strips boilerplate (scripts, styles,
+// nav/header/footer/aside), keeps headings, paragraphs, lists, quotes, links,
+// emphasis, fenced code and simple tables. Used directly for .html files and
+// per-chapter by the EPUB engine.
+
+pub fn html_entity(name: str) -> Option<str> {
+    if name == "amp" { return Option.Some("&".clone()) }
+    if name == "lt" { return Option.Some("<".clone()) }
+    if name == "gt" { return Option.Some(">".clone()) }
+    if name == "quot" { return Option.Some("\"".clone()) }
+    if name == "apos" { return Option.Some("'".clone()) }
+    if name == "nbsp" { return Option.Some(" ".clone()) }
+    if name == "mdash" { return Option.Some("\u{2014}".clone()) }
+    if name == "ndash" { return Option.Some("\u{2013}".clone()) }
+    if name == "hellip" { return Option.Some("\u{2026}".clone()) }
+    if name == "lsquo" { return Option.Some("\u{2018}".clone()) }
+    if name == "rsquo" { return Option.Some("\u{2019}".clone()) }
+    if name == "ldquo" { return Option.Some("\u{201C}".clone()) }
+    if name == "rdquo" { return Option.Some("\u{201D}".clone()) }
+    if name == "copy" { return Option.Some("\u{00A9}".clone()) }
+    if name == "reg" { return Option.Some("\u{00AE}".clone()) }
+    if name == "trade" { return Option.Some("\u{2122}".clone()) }
+    if name == "eacute" { return Option.Some("\u{00E9}".clone()) }
+    if name == "egrave" { return Option.Some("\u{00E8}".clone()) }
+    if name == "aacute" { return Option.Some("\u{00E1}".clone()) }
+    if name == "ntilde" { return Option.Some("\u{00F1}".clone()) }
+    if name == "uuml" { return Option.Some("\u{00FC}".clone()) }
+    if name == "ouml" { return Option.Some("\u{00F6}".clone()) }
+    if name == "auml" { return Option.Some("\u{00E4}".clone()) }
+    Option.None
+}
+
+pub fn decode_entities(s: str) -> str {
+    if find_first_byte(s, 38) < 0 { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c != 38 {
+            out.push_byte(c)
+            i = i + 1
+            continue
+        }
+        // Look for ';' within the next 12 bytes.
+        let semi = find_first_byte(s[i..std.num.min<u64>(s.len(), i + 14)], 59)
+        if semi < 0 {
+            out.push_byte(c)
+            i = i + 1
+            continue
+        }
+        let ent = s[i + 1..i + semi.to_u64()].clone()
+        let handled = false
+        if ent.len() > 0 && ent.byte(0) == 35 {
+            // Numeric reference: &#123; or &#x1F;
+            let mut_val: u64 = 0
+            let ok = true
+            if ent.len() > 2 && (ent.byte(1) == 120 || ent.byte(1) == 88) {
+                let k: u64 = 2
+                while k < ent.len() {
+                    let d = hex_nibble(ent.byte(k))
+                    if d < 0 { ok = false; break }
+                    mut_val = mut_val * 16 + d.to_u64()
+                    k = k + 1
+                }
+            } else {
+                let k: u64 = 1
+                while k < ent.len() {
+                    let b = ent.byte(k)
+                    if b < 48 || b > 57 { ok = false; break }
+                    mut_val = mut_val * 10 + (b - 48).to_u64()
+                    k = k + 1
+                }
+            }
+            if ok && mut_val > 0 && mut_val <= 0x10FFFF {
+                out.push_str(cp1252_to_utf8(mut_val))
+                handled = true
+            }
+        }
+        if !handled {
+            let mapped = html_entity(ascii_lower(ent))
+            if mapped is .Some(m) {
+                out.push_str(m)
+                handled = true
+            }
+        }
+        if handled {
+            i = i + semi.to_u64() + 1
+            continue
+        }
+        out.push_byte(c)
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_nibble(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i64() }
+    -1
+}
+
+pub fn html_heading_level(name: str) -> u64 {
+    if name == "h1" { return 1 }
+    if name == "h2" { return 2 }
+    if name == "h3" { return 3 }
+    if name == "h4" { return 4 }
+    if name == "h5" { return 5 }
+    if name == "h6" { return 6 }
+    0
+}
+
+pub fn html_skip_element(name: str) -> bool {
+    if name == "script" || name == "style" || name == "noscript" { return true }
+    if name == "nav" || name == "footer" || name == "header" || name == "aside" { return true }
+    if name == "svg" || name == "template" || name == "iframe" { return true }
+    false
+}
+
+pub fn html_void_element(name: str) -> bool {
+    if name == "br" || name == "hr" || name == "img" || name == "meta" || name == "link" { return true }
+    if name == "input" || name == "area" || name == "base" || name == "col" || name == "embed" { return true }
+    if name == "param" || name == "source" || name == "track" || name == "wbr" { return true }
+    false
+}
+
+fn html_is_block(name: str) -> bool {
+    if html_heading_level(name) > 0 { return true }
+    if name == "p" || name == "div" || name == "section" || name == "article" || name == "main" { return true }
+    if name == "ul" || name == "ol" || name == "li" || name == "blockquote" || name == "pre" { return true }
+    if name == "table" || name == "tr" || name == "td" || name == "th" || name == "tbody" || name == "thead" { return true }
+    if name == "dl" || name == "dt" || name == "dd" || name == "figure" || name == "figcaption" { return true }
+    if name == "hr" || name == "br" { return true }
+    false
+}
+
+// Extract an attribute value from the raw text inside a start tag.
+pub fn html_get_attr(attrs: str, want: str) -> Option<str> {
+    let i: u64 = 0
+    while i < attrs.len() {
+        while i < attrs.len() && is_ws(attrs.byte(i)) { i = i + 1 }
+        let ns = i
+        while i < attrs.len() {
+            let c = attrs.byte(i)
+            if is_ws(c) || c == 61 || c == 62 { break }
+            i = i + 1
+        }
+        let aname = ascii_lower(attrs[ns..i].clone())
+        while i < attrs.len() && is_ws(attrs.byte(i)) { i = i + 1 }
+        if i >= attrs.len() || attrs.byte(i) != 61 {
+            if aname == want { return Option.Some("".clone()) }
+            continue
+        }
+        i = i + 1
+        while i < attrs.len() && is_ws(attrs.byte(i)) { i = i + 1 }
+        if i >= attrs.len() { break }
+        let q = attrs.byte(i)
+        let val_start: u64 = 0
+        let val_end: u64 = 0
+        if q == 34 || q == 39 {
+            i = i + 1
+            val_start = i
+            while i < attrs.len() && attrs.byte(i) != q { i = i + 1 }
+            val_end = i
+            if i < attrs.len() { i = i + 1 }
+        } else {
+            val_start = i
+            while i < attrs.len() && !is_ws(attrs.byte(i)) && attrs.byte(i) != 62 { i = i + 1 }
+            val_end = i
+        }
+        if aname == want { return Option.Some(decode_entities(attrs[val_start..val_end].clone())) }
+    }
+    Option.None
+}
+
+pub fn html_to_markdown(raw: str) -> str {
+    html_to_markdown_opts(raw, 0, true)
+}
+
+pub fn html_to_markdown_opts(raw: str, heading_offset: u64, include_title: bool) -> str {
+    let blocks = Vec.new<str>()
+    let cur = ""  // current inline/block text
+    let link_hrefs = Vec.new<str>()
+    let link_pos = Vec.new<u64>()
+    let title_buf = ""
+    let title_mode = false
+    let skip_until = ""
+    let skip_nest: u64 = 0
+    let in_pre = false
+    let table_rows = Vec.new<Vec<str>>()
+    let cell = ""
+    let in_cell = false
+    let in_table = false
+    let heading_level: u64 = 0
+    let quote_depth: u64 = 0
+
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 60 {
+            // Comment
+            if i + 3 < raw.len() && raw.byte(i + 1) == 33 && raw.byte(i + 2) == 45 && raw.byte(i + 3) == 45 {
+                let endc = find_sub(raw, "-->", i + 4)
+                if endc < 0 { break }
+                i = endc.to_u64() + 3
+                continue
+            }
+            // Doctype / PI / declaration: skip to '>'
+            if i + 1 < raw.len() && (raw.byte(i + 1) == 33 || raw.byte(i + 1) == 63) {
+                let gt = find_first_byte(raw[i..raw.len()], 62)
+                if gt < 0 { break }
+                i = i + gt.to_u64() + 1
+                continue
+            }
+            let closing = i + 1 < raw.len() && raw.byte(i + 1) == 47
+            let ns = if closing { i + 2 } else { i + 1 }
+            let ne = ns
+            while ne < raw.len() {
+                let b = raw.byte(ne)
+                if is_ws(b) || b == 62 || b == 47 { break }
+                ne = ne + 1
+            }
+            let name = ascii_lower(raw[ns..ne].clone())
+            // Find the tag end, honoring quoted attributes.
+            let te = ne
+            let quote: u8 = 0
+            while te < raw.len() {
+                let b = raw.byte(te)
+                if quote != 0 {
+                    if b == quote { quote = 0 }
+                } else if b == 34 || b == 39 {
+                    quote = b
+                } else if b == 62 {
+                    break
+                }
+                te = te + 1
+            }
+            if te > raw.len() { te = raw.len() }
+            if te - ne > 8192 || (te >= raw.len() && raw.len() > 0 && (raw.byte(raw.len() - 1) != 62)) {
+                // Malformed or absurdly long tag: treat '<' as text.
+                if skip_until.len() == 0 && !in_pre && !title_mode {
+                    if in_cell { append_collapsed(mut cell, "<".clone()) }
+                    else { append_collapsed(mut cur, "<".clone()) }
+                }
+                i = i + 1
+                continue
+            }
+            let attrs = raw[ne..std.num.min<u64>(te, raw.len())].clone()
+            let self_close = te > ne && te - 1 > ne && raw.byte(te - 1) == 47
+            let next_i = if te < raw.len() { te + 1 } else { raw.len() }
+
+            if name.is_empty() {
+                i = next_i
+                continue
+            }
+            if skip_until.len() > 0 {
+                if name == skip_until {
+                    if closing {
+                        if skip_nest == 0 { skip_until = "".clone() } else { skip_nest = skip_nest - 1 }
+                    } else if !self_close {
+                        skip_nest = skip_nest + 1
+                    }
+                }
+                i = next_i
+                continue
+            }
+            if !closing && html_skip_element(name) {
+                if !self_close {
+                    skip_until = name.clone()
+                    skip_nest = 0
+                }
+                i = next_i
+                continue
+            }
+            if name == "title" {
+                if closing {
+                    title_mode = false
+                    let t = collapse_ws(decode_entities(title_buf))
+                    if !t.is_empty() && include_title { blocks.push("# $t") }
+                    title_buf = "".clone()
+                } else {
+                    title_mode = true
+                }
+                i = next_i
+                continue
+            }
+            if title_mode { i = next_i; continue }
+
+            if in_pre {
+                if closing && name == "pre" {
+                    in_pre = false
+                    let trimmed = trim_end_ws(cur)
+                    blocks.push("```\n$trimmed\n```")
+                    cur = "".clone()
+                }
+                i = next_i
+                continue
+            }
+
+            if name == "table" {
+                if closing {
+                    in_table = false
+                    if table_rows.len() > 0 {
+                        blocks.push(render_table(table_rows))
+                        table_rows = Vec.new<Vec<str>>()
+                    }
+                } else {
+                    if !in_table {
+                        flush_block(mut blocks, mut cur, quote_depth)
+                        in_table = true
+                        table_rows = Vec.new<Vec<str>>()
+                    }
+                }
+                i = next_i
+                continue
+            }
+            if in_table && (name == "tr" || name == "td" || name == "th" || name == "tbody" || name == "thead" || name == "tfoot") {
+                if name == "tr" {
+                    if closing {
+                        if in_cell { finish_cell(mut table_rows, mut cell, mut in_cell) }
+                    } else {
+                        table_rows.push(Vec.new<str>())
+                        in_cell = false
+                    }
+                } else if name == "td" || name == "th" {
+                    if closing {
+                        if in_cell { finish_cell(mut table_rows, mut cell, mut in_cell) }
+                    } else {
+                        if in_cell { finish_cell(mut table_rows, mut cell, mut in_cell) }
+                        cell = "".clone()
+                        in_cell = true
+                    }
+                }
+                i = next_i
+                continue
+            }
+            if in_table {
+                // Inline markup inside a cell (a, strong...) falls through.
+            }
+
+            if closing {
+                let hl = html_heading_level(name)
+                if hl > 0 {
+                    flush_block(mut blocks, mut cur, quote_depth)
+                    heading_level = 0
+                } else if name == "blockquote" {
+                    flush_block(mut blocks, mut cur, quote_depth)
+                    if quote_depth > 0 { quote_depth = quote_depth - 1 }
+                } else if name == "p" || name == "div" || name == "section" || name == "article" || name == "main" || name == "li" || name == "dd" || name == "dt" || name == "figcaption" {
+                    flush_block(mut blocks, mut cur, quote_depth)
+                } else if name == "a" {
+                    if link_hrefs.len() > 0 {
+                        let href = link_hrefs.pop() ?? ""
+                        let pos = link_pos.pop() ?? 0
+                        if cur.len() <= pos + 1 {
+                            cur = cur[0..pos].clone()
+                        } else {
+                            cur.push("]($href)")
+                        }
+                    }
+                } else if name == "strong" || name == "b" {
+                    cur.push("**")
+                } else if name == "em" || name == "i" {
+                    cur.push("*")
+                } else if name == "code" {
+                    cur.push("`")
+                } else if name == "ul" || name == "ol" {
+                    flush_block(mut blocks, mut cur, quote_depth)
+                }
+                i = next_i
+                continue
+            }
+
+            // Start tags.
+            let hl = html_heading_level(name)
+            if hl > 0 {
+                flush_block(mut blocks, mut cur, quote_depth)
+                heading_level = hl
+                cur = markdown_heading_prefix(hl + heading_offset)
+            } else if name == "p" || name == "div" || name == "section" || name == "article" || name == "main" || name == "dd" || name == "dt" || name == "figcaption" || name == "ul" || name == "ol" {
+                flush_block(mut blocks, mut cur, quote_depth)
+            } else if name == "li" {
+                flush_block(mut blocks, mut cur, quote_depth)
+                cur.push("- ")
+            } else if name == "blockquote" {
+                flush_block(mut blocks, mut cur, quote_depth)
+                quote_depth = quote_depth + 1
+            } else if name == "pre" {
+                flush_block(mut blocks, mut cur, quote_depth)
+                in_pre = true
+                cur = "```\n".clone()
+            } else if name == "hr" {
+                flush_block(mut blocks, mut cur, quote_depth)
+                blocks.push("---".clone())
+            } else if name == "br" {
+                let t = trim_end_ws(cur)
+                cur = "$t\n".clone()
+            } else if name == "a" {
+                let href = html_get_attr(attrs.clone(), "href")
+                match href {
+                    .Some(h) => {
+                        if !h.is_empty() {
+                            link_pos.push(cur.len())
+                            cur.push("[")
+                            link_hrefs.push(h)
+                        }
+                    },
+                    .None => { },
+                }
+            } else if name == "strong" || name == "b" {
+                cur.push("**")
+            } else if name == "em" || name == "i" {
+                cur.push("*")
+            } else if name == "code" {
+                cur.push("`")
+            }
+            i = next_i
+            continue
+        }
+
+        // Text run until next '<'.
+        let lt = find_first_byte(raw[i..raw.len()], 60)
+        let te = if lt < 0 { raw.len() } else { i + lt.to_u64() }
+        let text = decode_entities(raw[i..te].clone())
+        if title_mode {
+            title_buf.push(text)
+        } else if in_pre {
+            cur.push(text)
+        } else if in_cell {
+            append_collapsed(mut cell, text)
+        } else if skip_until.len() == 0 {
+            append_collapsed(mut cur, text)
+        }
+        i = te
+    }
+    if in_cell { finish_cell(mut table_rows, mut cell, mut in_cell) }
+    if in_table && table_rows.len() > 0 {
+        blocks.push(render_table(table_rows))
+    }
+    flush_block(mut blocks, mut cur, quote_depth)
+    let _ = heading_level
+    if blocks.len() == 0 { return "" }
+    std.text.join(blocks, "\n\n")
+}
+
+fn finish_cell(mut table_rows: Vec<Vec<str>>, mut cell: str, mut in_cell: bool) {
+    if !in_cell { return }
+    if table_rows.len() == 0 {
+        cell = "".clone()
+        in_cell = false
+        return
+    }
+    let c = collapse_ws(cell)
+    table_rows[table_rows.len() - 1].push(c)
+    cell = "".clone()
+    in_cell = false
+}
+
+fn markdown_heading_prefix(level: u64) -> str {
+    let n = if level > 6 { 6 } else { level }
+    let s = std.text.repeat("#", n)
+    "$s "
+}
+
+fn flush_block(mut blocks: Vec<str>, mut cur: str, quote_depth: u64) {
+    let t = clean_block(cur, quote_depth)
+    if !t.is_empty() { blocks.push(t) }
+    cur = "".clone()
+}
+
+// Trim every line and collapse internal runs of spaces, dropping blank lines.
+fn clean_block(s: str, quote_depth: u64) -> str {
+    let out = Vec.new<str>()
+    for line in s.split("\n") {
+        let t = collapse_ws(line)
+        if !t.is_empty() {
+            if quote_depth > 0 { out.push("> $t") } else { out.push(t) }
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+fn append_collapsed(mut cur: str, text: str) {
+    let i: u64 = 0
+    let space_pending = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if is_ws(c) {
+            space_pending = true
+            i = i + 1
+            continue
+        }
+        if space_pending {
+            if !cur.is_empty() && !cur.ends_with(" ") && !cur.ends_with("\n") {
+                std.text.push_byte(mut cur, 32)
+            }
+            space_pending = false
+        }
+        if c < 128 {
+            std.text.push_byte(mut cur, c)
+            i = i + 1
+        } else {
+            let lead = utf8_len(c)
+            let step = std.num.min<u64>(lead, text.len() - i)
+            cur.push(text[i..i + step].clone())
+            i = i + step
+        }
+    }
+    if space_pending && !cur.is_empty() && !cur.ends_with(" ") && !cur.ends_with("\n") {
+        std.text.push_byte(mut cur, 32)
+    }
+}
+
+fn utf8_len(lead: u8) -> u64 {
+    if lead < 0x80 { return 1 }
+    if lead >= 0xF0 { return 4 }
+    if lead >= 0xE0 { return 3 }
+    if lead >= 0xC0 { return 2 }
+    1
+}
+
+pub fn find_sub(s: str, needle: str, from: u64) -> i64 {
+    if from >= s.len() { return -1 }
+    let p = try { s.find_from(needle, from)? } catch { std.NotFound { .. } => return -1 }
+    p.to_i64()
+}
+
+pub fn extract_html(path: str, data: [u8]) -> Attempt {
+    let _ = path
+    let raw = std.text.from_utf8_lossy(data)
+    let md = html_to_markdown(raw)
+    let trimmed = trim_ws(md)
+    if trimmed.is_empty() {
+        return Attempt.Failed { msg: "no extractable content in ${base_name(path)}" }
+    }
+    let out = "$trimmed\n"
+    Attempt.Ok { e: Extracted { markdown: out.clone(), engine: "html".clone(), pages: Option.None, word_count: word_count(out), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}

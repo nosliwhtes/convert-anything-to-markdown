@@ -1,0 +1,427 @@
+namespace cam
+
+// vCard (.vcf) to Markdown, a pure-Blood replacement for the vobject-based
+// Python extractor. Produces the same section layout: one "## Full Name"
+// section per card and "- **Label:** value" lines in canonical property order.
+
+pub struct VProp {
+    name: str,
+    params: Vec<str>,
+    value: str,
+}
+
+fn vcf_upper(s: str) -> str { ascii_upper(s) }
+
+// Join "QUOTED-PRINTABLE" soft line breaks, then RFC 2425 folding.
+pub fn unfold_vcard(text: str) -> Vec<str> {
+    let raw = text.split("\n")
+    let merged = Vec.new<str>()
+    let in_qp = false
+    let prev_soft = false
+    for line0 in raw {
+        let line = if line0.ends_with("\r") { line0[0..line0.len() - 1].clone() } else { line0.clone() }
+        if prev_soft && merged.len() > 0 {
+            let last = merged[merged.len() - 1].clone()
+            let cut = last[0..last.len() - 1].clone()
+            let _ = merged.pop() ?? ""
+            merged.push("$cut$line")
+            prev_soft = line.ends_with("=")
+            continue
+        }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            if merged.len() > 0 {
+                let last = merged[merged.len() - 1].clone()
+                let _ = merged.pop() ?? ""
+                merged.push("$last${line[1..line.len()].clone()}")
+            } else {
+                merged.push(line.clone())
+            }
+            prev_soft = false
+            continue
+        }
+        merged.push(line.clone())
+        let hc = find_first_byte(line, 58)
+        let head0 = if hc >= 0 { ascii_lower(line[0..hc.to_u64()].clone()) } else { line.clone() }
+        let is_qp = head0.contains("quoted-printable")
+        if is_qp || in_qp {
+            prev_soft = line.ends_with("=")
+            in_qp = prev_soft
+        } else {
+            prev_soft = false
+        }
+    }
+    let _ = in_qp
+    merged
+}
+
+fn unescape_vcf(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 92 && i + 1 < s.len() {
+            let n = s.byte(i + 1)
+            if n == 110 || n == 78 { out.push_byte(10); i = i + 2; continue }
+            if n == 44 || n == 59 || n == 92 || n == 58 { out.push_byte(n); i = i + 2; continue }
+        }
+        out.push_byte(c)
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_digit_value(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i64() }
+    -1
+}
+
+pub fn decode_qp(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == 61 && i + 2 < s.len() {
+            let hi = hex_digit_value(s.byte(i + 1))
+            let lo = hex_digit_value(s.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                out.push_byte((hi.to_u64() * 16 + lo.to_u64()).to_u8())
+                i = i + 3
+                continue
+            }
+        }
+        out.push_byte(c)
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn parse_vcf_props(lines: [str]) -> Vec<VProp> {
+    let props = Vec.new<VProp>()
+    for line in lines {
+        if line.is_empty() { continue }
+        if line.starts_with("BEGIN:") || line.starts_with("END:") { continue }
+        let colon = find_first_byte(line, 58)
+        if colon < 0 { continue }
+        let cidx = colon.to_u64()
+        let left = line[0..cidx].clone()
+        let value = line[cidx + 1..line.len()].clone()
+        let segs = left.split(";")
+        if segs.len() == 0 { continue }
+        let name = segs[0].clone()
+        let dot = find_last_byte(name, 46)
+        if dot >= 0 {
+            let di = dot.to_u64()
+            name = name[di + 1..name.len()].clone()
+        }
+        let name_up = vcf_upper(trim_ws(name))
+        let params = Vec.new<str>()
+        let quoted_printable = false
+        let idx = 1
+        while idx < segs.len() {
+            let p = trim_ws(segs[idx])
+            if p.len() > 0 {
+                let pu = vcf_upper(p)
+                if pu.contains("QUOTED-PRINTABLE") || pu.starts_with("ENCODING=QUOTED-PRINTABLE") { quoted_printable = true }
+                params.push(pu)
+            }
+            idx = idx + 1
+        }
+        let raw_val = if quoted_printable { decode_qp(value) } else { unescape_vcf(value) }
+        props.push(VProp { name: name_up, params: params, value: raw_val })
+    }
+    props
+}
+
+pub fn vcf_label(name: str) -> Option<str> {
+    if name == "N" { return Option.Some("Name".clone()) }
+    if name == "NICKNAME" { return Option.Some("Nickname".clone()) }
+    if name == "PHOTO" { return Option.Some("Photo".clone()) }
+    if name == "BDAY" { return Option.Some("Birthday".clone()) }
+    if name == "ANNIVERSARY" { return Option.Some("Anniversary".clone()) }
+    if name == "GENDER" { return Option.Some("Gender".clone()) }
+    if name == "PRONOUNS" { return Option.Some("Pronouns".clone()) }
+    if name == "GRAMGENDER" { return Option.Some("Grammatical Gender".clone()) }
+    if name == "ADR" { return Option.Some("Address".clone()) }
+    if name == "LABEL" { return Option.Some("Delivery Address".clone()) }
+    if name == "TEL" { return Option.Some("Telephone".clone()) }
+    if name == "EMAIL" { return Option.Some("Email".clone()) }
+    if name == "IMPP" { return Option.Some("Instant Messaging".clone()) }
+    if name == "LANG" { return Option.Some("Languages Spoken".clone()) }
+    if name == "AGENT" { return Option.Some("Agent/Representative".clone()) }
+    if name == "GEO" { return Option.Some("Geolocation".clone()) }
+    if name == "TZ" { return Option.Some("Timezone".clone()) }
+    if name == "TITLE" { return Option.Some("Title".clone()) }
+    if name == "ROLE" { return Option.Some("Role".clone()) }
+    if name == "MEMBER" { return Option.Some("Member".clone()) }
+    if name == "RELATED" { return Option.Some("Related".clone()) }
+    if name == "ORG" { return Option.Some("Organization".clone()) }
+    if name == "LOGO" { return Option.Some("Logo".clone()) }
+    if name == "CATEGORIES" { return Option.Some("Categories".clone()) }
+    if name == "NOTE" { return Option.Some("Note".clone()) }
+    if name == "SOUND" { return Option.Some("Sound".clone()) }
+    if name == "SOCIALPROFILE" { return Option.Some("Social Profile".clone()) }
+    if name == "URL" { return Option.Some("URL".clone()) }
+    if name == "CALADRURI" { return Option.Some("Calendar Address".clone()) }
+    if name == "CALURI" { return Option.Some("Calendar URI".clone()) }
+    if name == "FBURL" { return Option.Some("Calendar Free/Busy URL".clone()) }
+    if name == "SORT-STRING" { return Option.Some("Sort String".clone()) }
+    if name == "MAILER" { return Option.Some("Email Service Provider".clone()) }
+    if name == "NAME" { return Option.Some("Source Name".clone()) }
+    if name == "SOURCE" { return Option.Some("Directory Source".clone()) }
+    if name == "KIND" { return Option.Some("vCard Type".clone()) }
+    if name == "XML" { return Option.Some("XML".clone()) }
+    if name == "PRODID" { return Option.Some("Product Identifier".clone()) }
+    if name == "REV" { return Option.Some("Revision".clone()) }
+    if name == "UID" { return Option.Some("Unique Identifier".clone()) }
+    if name == "CLIENTPIDMAP" { return Option.Some("Client PID Map".clone()) }
+    if name == "PROFILE" { return Option.Some("vCard Profile".clone()) }
+    if name == "CLASS" { return Option.Some("Privacy Classification".clone()) }
+    if name == "KEY" { return Option.Some("Public Encryption Key".clone()) }
+    Option.None
+}
+
+pub fn vcf_known_order() -> Vec<str> {
+    let v = Vec.new<str>()
+    for n in ["N", "NICKNAME", "PHOTO", "BDAY", "ANNIVERSARY", "GENDER", "PRONOUNS", "GRAMGENDER",
+        "ADR", "LABEL", "TEL", "EMAIL", "IMPP", "LANG", "AGENT", "GEO", "TZ", "TITLE", "ROLE",
+        "MEMBER", "RELATED", "ORG", "LOGO", "CATEGORIES", "NOTE", "SOUND", "SOCIALPROFILE", "URL",
+        "CALADRURI", "CALURI", "FBURL", "SORT-STRING", "MAILER", "NAME", "SOURCE", "KIND", "XML",
+        "PRODID", "REV", "UID", "CLIENTPIDMAP", "PROFILE", "CLASS", "KEY"] {
+        v.push(n.clone())
+    }
+    v
+}
+
+fn vcf_type_param(p: VProp) -> str {
+    let out = Vec.new<str>()
+    for param in p.params {
+        if param.starts_with("TYPE=") {
+            out.push(param[5..param.len()].clone())
+        } else if param == "WORK" || param == "HOME" || param == "VOICE" || param == "CELL" || param == "FAX" || param == "INTERNET" || param == "PREF" {
+            out.push(param.clone())
+        }
+    }
+    if out.len() == 0 { return "" }
+    std.text.join(out, ",")
+}
+
+fn vcf_structured_lines(name: str, value: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let parts = value.split(";")
+    if name == "N" {
+        let labels = ["Family", "Given", "Additional", "Prefix", "Suffix"]
+        let idx = 0
+        while idx < labels.len() && idx < parts.len() {
+            let p = trim_ws(parts[idx])
+            if !p.is_empty() { out.push("- ${labels[idx]}: $p") }
+            idx = idx + 1
+        }
+        return out
+    }
+    if name == "ADR" {
+        let labels = ["PO Box", "Apt/Suite", "Street", "City", "Region/State", "Postal Code", "Country"]
+        let idx = 0
+        while idx < labels.len() && idx < parts.len() {
+            let p = trim_ws(parts[idx])
+            if !p.is_empty() { out.push("- ${labels[idx]}: $p") }
+            idx = idx + 1
+        }
+        return out
+    }
+    out
+}
+
+fn vcf_value_lines(name: str, value: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if name == "N" || name == "ADR" {
+        let s = vcf_structured_lines(name, value)
+        if s.len() == 0 {
+            out.push("".clone())
+            return out
+        }
+        return s
+    }
+    if name == "CATEGORIES" {
+        let parts = value.split(",")
+        for p in parts {
+            let t = trim_ws(p)
+            if !t.is_empty() { out.push("- $t") }
+        }
+        if out.len() > 0 { return out }
+    }
+    if name == "ORG" {
+        let parts = value.split(";")
+        for p in parts {
+            let t = trim_ws(p)
+            if !t.is_empty() { out.push("- $t") }
+        }
+        if out.len() > 0 { return out }
+    }
+    if name == "NICKNAME" {
+        let parts = value.split(",")
+        if parts.len() > 1 {
+            for p in parts {
+                let t = trim_ws(p)
+                if !t.is_empty() { out.push("- $t") }
+            }
+            if out.len() > 0 { return out }
+        }
+    }
+    out.push(value.clone())
+    out
+}
+
+fn vcf_flat_value(name: str, value: str) -> str {
+    let lines = vcf_value_lines(name, value)
+    if lines.len() == 1 { return lines[0].clone() }
+    let cleaned = Vec.new<str>()
+    for l in lines {
+        if l.starts_with("- ") { cleaned.push(l[2..l.len()].clone()) } else { cleaned.push(l.clone()) }
+    }
+    std.text.join(cleaned, "; ")
+}
+
+pub fn render_vcard(props: [VProp]) -> Option<str> {
+    let version = ""
+    let full_name = ""
+    let has_version = false
+    let has_fn = false
+    for p in props {
+        if p.name == "VERSION" && !p.value.is_empty() && !has_version {
+            version = p.value.clone()
+            has_version = true
+        }
+        if p.name == "FN" && !p.value.is_empty() && !has_fn {
+            full_name = p.value.clone()
+            has_fn = true
+        }
+    }
+    if !has_version { return Option.None }
+    if !has_fn { return Option.None }
+
+    let out = "## $full_name\n"
+    // Canonical order first, then unknown properties in file order.
+    let seen = Vec.new<str>()
+    for known in vcf_known_order() {
+        let has = false
+        for p in props {
+            if p.name == known { has = true }
+        }
+        if !has { continue }
+        render_vcf_field(mut out, props, known)
+        seen.push(known.clone())
+    }
+    for p in props {
+        if p.name == "FN" || p.name == "VERSION" { continue }
+        if seen.contains(p.name) { continue }
+        // Render each unknown property once.
+        let already = false
+        for s in seen { if s == p.name { already = true } }
+        if already { continue }
+        let label = vcf_label(p.name) ?? p.name.clone()
+        let _ = label
+        render_vcf_field(mut out, props, p.name)
+        seen.push(p.name.clone())
+    }
+    out.push("\nvCard Version: $version")
+    Option.Some(out)
+}
+
+fn vcf_collect(props: [VProp], name: str) -> Vec<u64> {
+    let idxs = Vec.new<u64>()
+    let i: u64 = 0
+    while i < props.len() {
+        if props[i].name == name { idxs.push(i) }
+        i = i + 1
+    }
+    idxs
+}
+
+fn render_vcf_field(mut out: str, props: [VProp], name: str) {
+    let label = vcf_label(name) ?? name.clone()
+    let idxs = vcf_collect(props, name)
+    if idxs.len() == 0 { return }
+    if idxs.len() == 1 {
+        let p = props[idxs[0]]
+        let type_param = vcf_type_param(p)
+        let subs = vcf_value_lines(p.name, p.value)
+        let structured = p.name == "N" || p.name == "ADR"
+        if structured || subs.len() > 1 || (subs.len() == 1 && !type_param.is_empty()) {
+            out.push("- **$label:**\n")
+            if !type_param.is_empty() { out.push("  - Type: $type_param\n") }
+            for line in subs {
+                if line.starts_with("- ") {
+                    out.push("  $line\n")
+                } else {
+                    out.push("  - $line\n")
+                }
+            }
+        } else {
+            let vt = if subs.len() > 0 { subs[0].clone() } else { "" }
+            let value_text = if vt.starts_with("- ") { vt[2..vt.len()].clone() } else { vt }
+            out.push("- **$label:** $value_text\n")
+        }
+        return
+    }
+    out.push("- **$label:**\n")
+    for i in idxs {
+        let p = props[i]
+        let type_param = vcf_type_param(p)
+        let value_text = vcf_flat_value(p.name, p.value)
+        if !type_param.is_empty() {
+            out.push("  - $type_param: $value_text\n")
+        } else {
+            out.push("  - $value_text\n")
+        }
+    }
+}
+
+pub fn extract_vcf(path: str, data: [u8]) -> Attempt needs { std.sys.Fs } {
+    let _ = data
+    let text = try { read_text_lossy(path)? } catch { std.sys.IoError { .. } => return Attempt.Failed { msg: "Failed to read file $path" } }
+    let lines = unfold_vcard(text)
+    let cards = Vec.new<Vec<VProp>>()
+    let current_lines = Vec.new<str>()
+    let in_card = false
+    for line in lines {
+        let up = ascii_lower(line)
+        if up.starts_with("begin:vcard") {
+            current_lines = Vec.new<str>()
+            in_card = true
+            continue
+        }
+        if up.starts_with("end:vcard") {
+            if in_card {
+                cards.push(parse_vcf_props(current_lines.view_of()))
+            }
+            in_card = false
+            continue
+        }
+        if in_card { current_lines.push(line.clone()) }
+    }
+    if cards.len() == 0 {
+        return Attempt.Failed { msg: "Invalid vCard: no vCard found in file.".clone() }
+    }
+    let parts = Vec.new<str>()
+    for card in cards {
+        let rendered = render_vcard(card.view_of())
+        if rendered is .Some(s) {
+            parts.push(s)
+        } else {
+            // Distinguish missing VERSION from missing FN for the error text.
+            let has_version = false
+            let has_fn = false
+            for p in card {
+                if p.name == "VERSION" { has_version = true }
+                if p.name == "FN" { has_fn = true }
+            }
+            if !has_version { return Attempt.Failed { msg: "Invalid vCard: missing VERSION field.".clone() } }
+            if !has_fn { return Attempt.Failed { msg: "Invalid vCard: missing FN (Full Name) field.".clone() } }
+        }
+    }
+    let md = std.text.join(parts, "\n\n")
+    let wc = word_count(md)
+    Attempt.Ok { e: Extracted { markdown: md, engine: "vcf".clone(), pages: Option.None, word_count: wc, warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}

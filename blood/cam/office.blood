@@ -1,0 +1,804 @@
+namespace cam
+
+// Pure-Blood Office engines: DOCX, PPTX, XLSX and OpenDocument (ODT/ODS/ODP).
+// Everything is parsed from the ZIP container with the `zip` package and
+// tokenized with the streaming `xml` scanner.
+
+// A tiny helper around xml.Scanner: push the whole document, finish, and let
+// the caller pull tokens in a loop. The scanner is returned so the caller can
+// call `next` itself; Small wrapper functions keep the loops readable.
+fn xml_step(mut sc: xml.Scanner) -> xml.Step {
+    try { sc.next()? } catch { _ => xml.Step.Eof }
+}
+
+fn xml_text_str(token: xml.Token, buf: [u8]) -> str {
+    xml.decode(token.content(buf))
+}
+
+fn attr_str(token: xml.Token, buf: [u8], name: str) -> str {
+    match token.attr(buf, name) {
+        .Some(a) => a.value(buf),
+        .None => "",
+    }
+}
+
+// ---- DOCX -----------------------------------------------------------------
+
+fn docx_heading_level(style: str) -> u64 {
+    let s = ascii_lower(style)
+    if !s.starts_with("heading") { return 0 }
+    let rest = s[7..s.len()].clone()
+    let t = trim_ws(rest)
+    if t.is_empty() { return 1 }
+    let n = std.num.parse_u64(t) ?? 1
+    if n < 1 { return 1 }
+    if n > 6 { return 6 }
+    n
+}
+
+fn docx_style_names(data: [u8]) -> Vec<(str, str)> {
+    let out = Vec.new<(str, str)>()
+    let bytes = match read_zip_entry(data, "word/styles.xml") {
+        .Some(b) => b,
+        .None => return out,
+    }
+    let cur_id = ""
+    let sc = xml.Scanner.new()
+    sc.push(bytes.view_of())
+    sc.finish()
+    let done = false
+    while !done {
+        match xml_step(mut sc) {
+            .Token { token } => {
+                let kind = token.kind
+                let buf = sc.buffer()
+                if kind is .StartTag || kind is .EmptyTag {
+                    if token.named(buf, "style") {
+                        cur_id = attr_str(token, buf, "styleId")
+                    } else if token.named(buf, "name") && !cur_id.is_empty() {
+                        let nm = attr_str(token, buf, "val")
+                        if !nm.is_empty() { out.push((cur_id.clone(), nm)) }
+                    }
+                } else if kind is .EndTag {
+                    if token.named(buf, "style") { cur_id = "".clone() }
+                }
+            },
+            .NeedMore => { },
+            .Eof => { done = true },
+        }
+    }
+    out
+}
+
+fn docx_style_lookup(styles: [(str, str)], id: str) -> str {
+    if id.is_empty() { return "" }
+    for pair in styles {
+        let (sid, name) = pair
+        if sid == id { return name.clone() }
+    }
+    id.clone()
+}
+
+pub fn extract_docx(path: str, data: [u8]) -> Attempt {
+    let styles = docx_style_names(data)
+    let xml_bytes = match read_zip_entry(data, "word/document.xml") {
+        .Some(b) => b,
+        .None => return Attempt.Failed { msg: "python-docx failed on ${base_name(path)}: word/document.xml missing" },
+    }
+    let blocks = Vec.new<str>()
+    let para = std.bytes.Bytes.new()
+    let para_style = ""
+    let in_para = false
+    let in_text = false
+    let in_pstyle = false
+    let in_table = false
+    let rows = Vec.new<Vec<str>>()
+    let in_cell = false
+    let cell = std.bytes.Bytes.new()
+    let cell_extra = std.bytes.Bytes.new()
+
+    let sc = xml.Scanner.new()
+    sc.push(xml_bytes.view_of())
+    sc.finish()
+    let done = false
+    while !done {
+        let step = xml_step(mut sc)
+        match step {
+            .Token { token } => {
+                let kind = token.kind
+                if kind is .Text {
+                    if in_text || in_pstyle {
+                        let txt = xml_text_str(token, sc.buffer())
+                        if in_text {
+                            if in_cell { cell_extra.push_str(txt) } else { para.push_str(txt) }
+                        }
+                    }
+                    continue
+                }
+                let buf = sc.buffer()
+                if kind is .StartTag || kind is .EmptyTag {
+                    let empty = kind is .EmptyTag
+                    if token.named(buf, "p") {
+                        if in_cell {
+                            // Paragraph inside a table cell: new logical line.
+                            if cell_extra.len() > 0 { cell_extra.push_str(" ") }
+                        } else {
+                            if para.len() > 0 { para.clear() }
+                            para_style = ""
+                            in_para = true
+                        }
+                        if empty { in_para = false }
+                        continue
+                    }
+                    if token.named(buf, "pStyle") {
+                        in_pstyle = true
+                        let v = attr_str(token, buf, "val")
+                        if !v.is_empty() { para_style = v }
+                        if empty { in_pstyle = false }
+                        continue
+                    }
+                    if token.named(buf, "t") {
+                        in_text = !empty
+                        continue
+                    }
+                    if token.named(buf, "tab") {
+                        if in_cell { cell_extra.push_str(" ") } else if in_para { para.push_str(" ") }
+                        continue
+                    }
+                    if token.named(buf, "br") || token.named(buf, "cr") {
+                        if in_cell { cell_extra.push_str(" ") } else if in_para { para.push_str(" ") }
+                        continue
+                    }
+                    if token.named(buf, "tbl") {
+                        if !in_cell {
+                            // Flush a pending paragraph buffer.
+                            docx_flush_para(mut blocks, mut para, docx_style_lookup(styles.view_of(), para_style.clone()))
+                            in_para = false
+                        }
+                        in_table = true
+                        rows.clear()
+                        continue
+                    }
+                    if in_table && token.named(buf, "tr") {
+                        rows.push(Vec.new<str>())
+                        continue
+                    }
+                    if in_table && token.named(buf, "tc") {
+                        in_cell = true
+                        cell.clear()
+                        cell_extra.clear()
+                        continue
+                    }
+                    if token.named(buf, "sectPr") { continue }
+                    continue
+                }
+                if kind is .EndTag {
+                    if token.named(buf, "pStyle") { in_pstyle = false; continue }
+                    if token.named(buf, "t") { in_text = false; continue }
+                    if token.named(buf, "p") {
+                        if !in_cell {
+                            docx_flush_para(mut blocks, mut para, docx_style_lookup(styles.view_of(), para_style.clone()))
+                            in_para = false
+                        }
+                        continue
+                    }
+                    if token.named(buf, "tc") {
+                        if in_cell && rows.len() > 0 {
+                            let cell_text = collapse_ws(cell.to_str() ?? "")
+                            let extra_text = collapse_ws(cell_extra.to_str() ?? "")
+                            let full = if extra_text.is_empty() { cell_text } else if cell_text.is_empty() { extra_text } else { "$cell_text $extra_text" }
+                            rows[rows.len() - 1].push(full)
+                        }
+                        in_cell = false
+                        cell.clear()
+                        cell_extra.clear()
+                        continue
+                    }
+                    if token.named(buf, "tbl") {
+                        in_table = false
+                        let rendered = render_table(rows)
+                        if !rendered.is_empty() { blocks.push(rendered) }
+                        rows.clear()
+                        continue
+                    }
+                    continue
+                }
+            },
+            .NeedMore => { },
+            .Eof => { done = true },
+        }
+    }
+    let md = std.text.join(blocks, "\n\n")
+    if md.is_empty() {
+        return Attempt.Failed { msg: "python-docx failed on ${base_name(path)}: no content" }
+    }
+    let out = "${trim_ws(md)}\n"
+    Attempt.Ok { e: Extracted { markdown: out.clone(), engine: "docx".clone(), pages: Option.None, word_count: word_count(out), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}
+
+fn docx_flush_para(mut blocks: Vec<str>, mut para: std.bytes.Bytes, style: str) {
+    let text = collapse_ws(para.to_str() ?? "")
+    para.clear()
+    if text.is_empty() { return }
+    let level = docx_heading_level(style)
+    if level > 0 {
+        blocks.push("${std.text.repeat("#", level)} $text")
+    } else {
+        blocks.push(text)
+    }
+}
+
+// ---- PPTX -----------------------------------------------------------------
+
+pub fn extract_pptx(path: str, data: [u8]) -> Attempt {
+    let archive = match zip_bytes(data) {
+        .Some(a) => a,
+        .None => return Attempt.Failed { msg: "python-pptx failed on ${base_name(path)}: not a zip archive" },
+    }
+    // Collect slide entry indices with a numeric sort key.
+    let slide_nums = Vec.new<u64>()
+    let slide_paths = Vec.new<str>()
+    for entry in zip.Archive.entries(archive) {
+        let p = entry.path
+        if p.starts_with("ppt/slides/slide") && p.ends_with(".xml") {
+            let mid = p[16..p.len() - 4].clone()
+            if mid.len() > 0 {
+                let mut_ok = true
+                for k in 0..mid.len() {
+                    let c = mid.byte(k)
+                    if c < 48 || c > 57 { mut_ok = false }
+                }
+                if mut_ok {
+                    let n = std.num.parse_u64(mid.clone()) ?? 0
+                    slide_nums.push(n)
+                    slide_paths.push(p.clone())
+                }
+            }
+        }
+    }
+    if slide_paths.len() == 0 {
+        return Attempt.Failed { msg: "python-pptx failed on ${base_name(path)}: no slides" }
+    }
+    // Insertion sort by slide number.
+    let i: u64 = 1
+    while i < slide_nums.len() {
+        let key_n = slide_nums[i]
+        let key_p = slide_paths[i].clone()
+        let j = i
+        while j > 0 && slide_nums[j - 1] > key_n {
+            slide_nums[j] = slide_nums[j - 1]
+            slide_paths[j] = slide_paths[j - 1].clone()
+            j = j - 1
+        }
+        slide_nums[j] = key_n
+        slide_paths[j] = key_p
+        i = i + 1
+    }
+    let sections = Vec.new<str>()
+    let idx: u64 = 0
+    while idx < slide_paths.len() {
+        let sp = slide_paths[idx].clone()
+        let sbytes = match read_zip_entry(data, sp) {
+            .Some(b) => b,
+            .None => { idx = idx + 1; continue },
+        }
+        let paras = pptx_paragraphs(sbytes.view_of())
+        let lines = Vec.new<str>()
+        let n = idx + 1
+        lines.push("## Slide $n")
+        for para in paras {
+            let p = collapse_ws(para)
+            if !p.is_empty() { lines.push(p) }
+        }
+        let notes_path = "ppt/notesSlides/notesSlide$n.xml"
+        if read_zip_entry(data, notes_path) is .Some(nb) {
+            let nparas = pptx_paragraphs(nb.view_of())
+            let notes = Vec.new<str>()
+            for para in nparas {
+                let p = collapse_ws(para)
+                if p.is_empty() { continue }
+                // Skip the slide-number placeholder and bare page numbers.
+                let all_digits = true
+                for k in 0..p.len() {
+                    let c = p.byte(k)
+                    if c < 48 || c > 57 { all_digits = false }
+                }
+                if all_digits { continue }
+                notes.push(p)
+            }
+            if notes.len() > 0 {
+                let note_text = std.text.join(notes, " ")
+                lines.push("**Notes:** $note_text")
+            }
+        }
+        sections.push(std.text.join(lines, "\n\n"))
+        idx = idx + 1
+    }
+    let md = std.text.join(sections, "\n\n---\n\n")
+    let out = "${trim_ws(md)}\n"
+    Attempt.Ok { e: Extracted { markdown: out.clone(), engine: "pptx".clone(), pages: Option.Some(slide_paths.len()), word_count: word_count(out), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}
+
+// Paragraph texts from one slide (or notes) XML: runs of <a:p> ... <a:t>text</a:t>.
+fn pptx_paragraphs(data: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let in_t = false
+    let in_para = false
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let done = false
+    while !done {
+        match xml_step(mut sc) {
+            .Token { token } => {
+                let kind = token.kind
+                let buf = sc.buffer()
+                if kind is .Text {
+                    if in_t { cur.push_str(xml_text_str(token, buf)) }
+                } else if kind is .StartTag || kind is .EmptyTag {
+                    let empty = kind is .EmptyTag
+                    if token.named(buf, "p") {
+                        in_para = true
+                        if empty { in_para = false }
+                        continue
+                    }
+                    if token.named(buf, "t") { in_t = !empty; continue }
+                    if token.named(buf, "br") { cur.push_str(" "); continue }
+                } else if kind is .EndTag {
+                    if token.named(buf, "t") { in_t = false; continue }
+                    if token.named(buf, "p") {
+                        out.push(cur.to_str() ?? "")
+                        cur.clear()
+                        in_para = false
+                        continue
+                    }
+                }
+            },
+            .NeedMore => { },
+            .Eof => { done = true },
+        }
+    }
+    let _ = in_para
+    out
+}
+
+// ---- XLSX -----------------------------------------------------------------
+
+fn xlsx_col_index(letters: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..letters.len() {
+        let c = letters.byte(i)
+        if c >= 65 && c <= 90 { n = n * 26 + (c - 64).to_u64() }
+        else if c >= 97 && c <= 122 { n = n * 26 + (c - 96).to_u64() }
+        else { break }
+    }
+    if n > 0 { n - 1 } else { 0 }
+}
+
+// Parse a cell reference like "B12" into (row index 0-based, column index).
+fn xlsx_cell_ref(ref: str) -> (u64, u64) {
+    let col_letters = ""
+    let k: u64 = 0
+    while k < ref.len() {
+        let c = ref.byte(k)
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { k = k + 1 } else { break }
+    }
+    col_letters = ref[0..k].clone()
+    let col = xlsx_col_index(col_letters)
+    let rowpart = ref[k..ref.len()].clone()
+    let mut_row = std.num.parse_u64(rowpart) ?? 1
+    if mut_row < 1 { mut_row = 1 }
+    (mut_row - 1, col)
+}
+
+fn xlsx_shared_strings(data: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let in_si = false
+    let in_t = false
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let done = false
+    while !done {
+        match xml_step(mut sc) {
+            .Token { token } => {
+                let kind = token.kind
+                let buf = sc.buffer()
+                if kind is .Text {
+                    if in_t { cur.push_str(xml_text_str(token, buf)) }
+                } else if kind is .StartTag || kind is .EmptyTag {
+                    let empty = kind is .EmptyTag
+                    if token.named(buf, "si") {
+                        in_si = true
+                        cur.clear()
+                        if empty {
+                            out.push("".clone())
+                            in_si = false
+                        }
+                        continue
+                    }
+                    if token.named(buf, "t") { in_t = !empty; continue }
+                } else if kind is .EndTag {
+                    if token.named(buf, "t") { in_t = false; continue }
+                    if token.named(buf, "si") { out.push(cur.to_str() ?? ""); cur.clear(); in_si = false; continue }
+                }
+            },
+            .NeedMore => { },
+            .Eof => { done = true },
+        }
+    }
+    let _ = in_si
+    out
+}
+
+// Parse a worksheet into rows of strings, filling sparse cells by column index.
+fn xlsx_sheet_rows(data: [u8], shared: [str]) -> Vec<Vec<str>> {
+    let rows = Vec.new<Vec<str>>()
+    // We store raw cells per row in a Map row -> Map col -> cell via vectors.
+    let row_idx_of_cell: u64 = 0
+    let col_of_cell: u64 = 0
+    let cur_row: u64 = 0
+    let in_v = false
+    let in_t = false
+    let in_is = false
+    let val = std.bytes.Bytes.new()
+    let cell_type = ""
+    let saw_cell = false
+    let sc = xml.Scanner.new()
+    sc.push(data)
+    sc.finish()
+    let done = false
+    while !done {
+        match xml_step(mut sc) {
+            .Token { token } => {
+                let kind = token.kind
+                let buf = sc.buffer()
+                if kind is .Text {
+                    if in_v || in_t { val.push_str(xml_text_str(token, buf)) }
+                    continue
+                }
+                if kind is .StartTag || kind is .EmptyTag {
+                    let empty = kind is .EmptyTag
+                    if token.named(buf, "row") {
+                        let r = attr_str(token, buf, "r")
+                        if !r.is_empty() {
+                            cur_row = (std.num.parse_u64(r) ?? 1)
+                            if cur_row > 0 { cur_row = cur_row - 1 }
+                        } else {
+                            cur_row = rows.len()
+                        }
+                        if empty { cur_row = cur_row + 1 }
+                        continue
+                    }
+                    if token.named(buf, "c") {
+                        let ref = attr_str(token, buf, "r")
+                        let (ri, ci) = if ref.is_empty() { (cur_row, col_of_cell) } else { xlsx_cell_ref(ref) }
+                        row_idx_of_cell = ri
+                        col_of_cell = if ref.is_empty() { ci + 1 } else { ci + 1 }
+                        cell_type = attr_str(token, buf, "t")
+                        val.clear()
+                        saw_cell = true
+                        if empty {
+                            xlsx_put(mut rows, row_idx_of_cell, ci, "".clone())
+                            saw_cell = false
+                        }
+                        continue
+                    }
+                    if token.named(buf, "v") { in_v = !empty; continue }
+                    if token.named(buf, "is") { in_is = true; continue }
+                    if token.named(buf, "t") { in_t = !empty; continue }
+                    continue
+                }
+                if kind is .EndTag {
+                    if token.named(buf, "t") { in_t = false; continue }
+                    if token.named(buf, "is") { in_is = false; continue }
+                    if token.named(buf, "v") { in_v = false; continue }
+                    if token.named(buf, "c") {
+                        if saw_cell {
+                            let raw = val.to_str() ?? ""
+                            let mut_text = raw.clone()
+                            if cell_type == "s" {
+                                let si = std.num.parse_u64(trim_ws(raw)) ?? 0
+                                if si < shared.len() { mut_text = shared[si].clone() } else { mut_text = "".clone() }
+                            } else if cell_type == "b" {
+                                mut_text = if trim_ws(raw) == "1" { "TRUE".clone() } else { "FALSE".clone() }
+                            } else if cell_type == "inlineStr" || in_is {
+                                mut_text = raw.clone()
+                            }
+                            // Drop a trailing ".0" from integral numbers.
+                            let cleaned = xlsx_number_clean(mut_text)
+                            xlsx_put(mut rows, row_idx_of_cell, col_of_cell - 1, collapse_ws(cleaned))
+                            saw_cell = false
+                        }
+                        continue
+                    }
+                }
+            },
+            .NeedMore => { },
+            .Eof => { done = true },
+        }
+    }
+    let _ = in_is
+    // Trim trailing all-empty rows.
+    while rows.len() > 0 {
+        let last = rows[rows.len() - 1]
+        let mut_any = false
+        for c in last { if !c.is_empty() { mut_any = true } }
+        if mut_any { break }
+        let _ = rows.pop() ?? Vec.new<str>()
+    }
+    rows
+}
+
+fn xlsx_number_clean(s: str) -> str {
+    if !s.ends_with(".0") { return s.clone() }
+    let head = s[0..s.len() - 2].clone()
+    if head.is_empty() { return s.clone() }
+    for i in 0..head.len() {
+        let c = head.byte(i)
+        if !((c >= 48 && c <= 57) || c == 45) { return s.clone() }
+    }
+    head
+}
+
+// Ensure rows has row `ri` and its column `ci` filled.
+fn xlsx_put(mut rows: Vec<Vec<str>>, ri: u64, ci: u64, value: str) {
+    while rows.len() <= ri { rows.push(Vec.new<str>()) }
+    while rows[ri].len() <= ci { rows[ri].push("".clone()) }
+    rows[ri][ci] = value.clone()
+}
+
+fn xlsx_sheet_targets(workbook_xml: [u8], rels_xml: [u8]) -> Vec<(str, str)> {
+    let rels = Vec.new<(str, str)>()
+    let cur_id = ""
+    let sc = xml.Scanner.new()
+    sc.push(rels_xml)
+    sc.finish()
+    let done = false
+    while !done {
+        match xml_step(mut sc) {
+            .Token { token } => {
+                let kind = token.kind
+                let buf = sc.buffer()
+                if kind is .StartTag || kind is .EmptyTag {
+                    if token.named(buf, "Relationship") {
+                        let id = attr_str(token, buf, "Id")
+                        let target = attr_str(token, buf, "Target")
+                        if !id.is_empty() {
+                            rels.push((id.clone(), target))
+                        }
+                    }
+                }
+                let _ = cur_id
+            },
+            .NeedMore => { },
+            .Eof => { done = true },
+        }
+    }
+    let sheets = Vec.new<(str, str)>()
+    let sc2 = xml.Scanner.new()
+    sc2.push(workbook_xml)
+    sc2.finish()
+    let done2 = false
+    while !done2 {
+        match xml_step(mut sc2) {
+            .Token { token } => {
+                let kind = token.kind
+                let buf = sc2.buffer()
+                if kind is .StartTag || kind is .EmptyTag {
+                    if token.named(buf, "sheet") {
+                        let name = attr_str(token, buf, "name")
+                        let rid = attr_str(token, buf, "id")
+                        let mut_target = ""
+                        for (id, target) in rels {
+                            if id == rid { mut_target = target.clone() }
+                        }
+                        if !mut_target.is_empty() {
+                            sheets.push((name, xlsx_resolve_target(mut_target)))
+                        }
+                    }
+                }
+            },
+            .NeedMore => { },
+            .Eof => { done2 = true },
+        }
+    }
+    sheets
+}
+
+fn xlsx_resolve_target(target: str) -> str {
+    if target.starts_with("/") { return target[1..target.len()].clone() }
+    if target.starts_with("xl/") { return normalize_path(target) }
+    normalize_path("xl/$target")
+}
+
+pub fn extract_xlsx(path: str, data: [u8]) -> Attempt {
+    let wb = match read_zip_entry(data, "xl/workbook.xml") {
+        .Some(b) => b,
+        .None => return Attempt.Failed { msg: "openpyxl failed on ${base_name(path)}: xl/workbook.xml missing" },
+    }
+    let rels = match read_zip_entry(data, "xl/_rels/workbook.xml.rels") {
+        .Some(b) => b,
+        .None => Vec.new<u8>(),
+    }
+    let shared = match read_zip_entry(data, "xl/sharedStrings.xml") {
+        .Some(b) => xlsx_shared_strings(b.view_of()),
+        .None => Vec.new<str>(),
+    }
+    let sheets = xlsx_sheet_targets(wb.view_of(), rels.view_of())
+    if sheets.len() == 0 {
+        return Attempt.Failed { msg: "openpyxl failed on ${base_name(path)}: no sheets" }
+    }
+    let sections = Vec.new<str>()
+    for pair in sheets {
+        let (name, target) = pair
+        let rows = match read_zip_entry(data, target) {
+            .Some(sb) => xlsx_sheet_rows(sb.view_of(), shared.view_of()),
+            .None => Vec.new<Vec<str>>(),
+        }
+        sections.push("## $name")
+        if rows.len() > 0 {
+            sections.push(render_table(rows))
+        } else {
+            sections.push("_(empty sheet)_".clone())
+        }
+    }
+    let md = std.text.join(sections, "\n\n")
+    let out = "${trim_ws(md)}\n"
+    Attempt.Ok { e: Extracted { markdown: out.clone(), engine: "xlsx".clone(), pages: Option.None, word_count: word_count(out), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}
+
+// ---- OpenDocument (ODT / ODS / ODP) ---------------------------------------
+
+pub fn extract_odf(path: str, data: [u8], kind: FileKind) -> Attempt {
+    let content = match read_zip_entry(data, "content.xml") {
+        .Some(b) => b,
+        .None => return Attempt.Failed { msg: "no content.xml in ${base_name(path)}" },
+    }
+    let blocks = Vec.new<str>()
+    let cur = std.bytes.Bytes.new()
+    let in_para = false
+    let heading_level: u64 = 0
+    let in_table = false
+    let rows = Vec.new<Vec<str>>()
+    let in_cell = false
+    let cell = std.bytes.Bytes.new()
+    let pages: u64 = 0
+    let sc = xml.Scanner.new()
+    sc.push(content.view_of())
+    sc.finish()
+    let done = false
+    while !done {
+        match xml_step(mut sc) {
+            .Token { token } => {
+                let kind_tok = token.kind
+                let buf = sc.buffer()
+                if kind_tok is .Text {
+                    if in_cell {
+                        cell.push_str(xml_text_str(token, buf))
+                    } else if in_para {
+                        cur.push_str(xml_text_str(token, buf))
+                    }
+                    continue
+                }
+                if kind_tok is .StartTag || kind_tok is .EmptyTag {
+                    let empty = kind_tok is .EmptyTag
+                    if token.named(buf, "h") {
+                        in_para = true
+                        let lvl = attr_str(token, buf, "outline-level")
+                        heading_level = if lvl.is_empty() { 1 } else { std.num.parse_u64(lvl) ?? 1 }
+                        if heading_level < 1 { heading_level = 1 }
+                        if heading_level > 6 { heading_level = 6 }
+                        if empty { in_para = false }
+                        continue
+                    }
+                    if token.named(buf, "p") {
+                        in_para = true
+                        if empty { in_para = false }
+                        continue
+                    }
+                    if token.named(buf, "s") {
+                        if in_cell { cell.push_str(" ") } else if in_para { cur.push_str(" ") }
+                        continue
+                    }
+                    if token.named(buf, "tab") || token.named(buf, "line-break") {
+                        if in_cell { cell.push_str(" ") } else if in_para { cur.push_str(" ") }
+                        continue
+                    }
+                    if token.named(buf, "page") {
+                        // ODP slides.
+                        pages = pages + 1
+                        odf_flush_para(mut blocks, mut cur, heading_level)
+                        heading_level = 0
+                        in_para = false
+                        if kind == FileKind.Odp {
+                            blocks.push("## Slide $pages")
+                        }
+                        continue
+                    }
+                    if token.named(buf, "table") {
+                        odf_flush_para(mut blocks, mut cur, heading_level)
+                        heading_level = 0
+                        in_para = false
+                        in_table = true
+                        rows.clear()
+                        if kind == FileKind.Ods {
+                            let tname = attr_str(token, buf, "name")
+                            if !tname.is_empty() { blocks.push("## $tname") }
+                        }
+                        continue
+                    }
+                    if in_table && token.named(buf, "table-row") {
+                        rows.push(Vec.new<str>())
+                        continue
+                    }
+                    if in_table && token.named(buf, "table-cell") {
+                        in_cell = true
+                        cell.clear()
+                        continue
+                    }
+                    continue
+                }
+                if kind_tok is .EndTag {
+                    if token.named(buf, "h") || token.named(buf, "p") {
+                        if in_cell {
+                            if cell.len() > 0 { cell.push_str(" ") }
+                        } else if in_para {
+                            odf_flush_para(mut blocks, mut cur, heading_level)
+                            heading_level = 0
+                            in_para = false
+                        }
+                        continue
+                    }
+                    if token.named(buf, "table-cell") {
+                        if in_cell && rows.len() > 0 {
+                            rows[rows.len() - 1].push(collapse_ws(cell.to_str() ?? ""))
+                        }
+                        in_cell = false
+                        cell.clear()
+                        continue
+                    }
+                    if token.named(buf, "table") {
+                        in_table = false
+                        // Trim trailing empty rows before rendering.
+                        while rows.len() > 0 {
+                            let last = rows[rows.len() - 1]
+                            let any = false
+                            for c in last { if !c.is_empty() { any = true } }
+                            if any { break }
+                            let _ = rows.pop() ?? Vec.new<str>()
+                        }
+                        let rendered = render_table(rows)
+                        if !rendered.is_empty() { blocks.push(rendered) }
+                        rows.clear()
+                        continue
+                    }
+                    continue
+                }
+            },
+            .NeedMore => { },
+            .Eof => { done = true },
+        }
+    }
+    odf_flush_para(mut blocks, mut cur, heading_level)
+    let md = std.text.join(blocks, "\n\n")
+    if trim_ws(md).is_empty() {
+        return Attempt.Failed { msg: "no readable content in ${base_name(path)}" }
+    }
+    let out = "${trim_ws(md)}\n"
+    let pg: Option<u64> = if kind == FileKind.Odp { Option.Some(pages) } else { Option.None }
+    Attempt.Ok { e: Extracted { markdown: out.clone(), engine: "odf".clone(), pages: pg, word_count: word_count(out), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}
+
+fn odf_flush_para(mut blocks: Vec<str>, mut cur: std.bytes.Bytes, heading_level: u64) {
+    let text = collapse_ws(cur.to_str() ?? "")
+    cur.clear()
+    if text.is_empty() { return }
+    if heading_level > 0 {
+        blocks.push("${std.text.repeat("#", heading_level)} $text")
+    } else {
+        blocks.push(text)
+    }
+}

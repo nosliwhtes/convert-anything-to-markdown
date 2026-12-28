@@ -10,8 +10,14 @@ basics of contributing code, reporting bugs, and suggesting new extractors.
 git clone https://github.com/nosliwhtes/convert-anything-to-markdown.git
 cd convert-anything-to-markdown
 
-# Install the locked development environment
-cd src
+# v2 implementation: the Blood package (native binary, zero runtime deps)
+cd blood/cam
+blood check
+blood test
+blood build --release -o cam
+
+# Python oracle (kept for parity checks and CI)
+cd ../../src
 uv sync --locked --extra dev
 
 # Run offline tests, lint, and package builds
@@ -19,6 +25,9 @@ uv run --no-sync pytest
 uv run --no-sync ruff check .
 uv run --no-sync python -m build --installer uv
 ```
+
+New extractors belong in `blood/cam` unless they depend on a Python-only
+library, in which case they stay in `src/` as an oracle.
 
 ## Project structure
 

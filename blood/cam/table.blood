@@ -1,0 +1,132 @@
+namespace cam
+
+// Markdown table rendering shared by the CSV, Office and HTML engines, plus
+// the CSV/TSV extractor built on the pure-Blood `csv` package.
+
+pub fn escape_table_cell(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 124 {
+            out.push_str("\\|")
+        } else if c == 10 || c == 13 {
+            out.push_byte(32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn render_table(rows: Vec<Vec<str>>) -> str {
+    if rows.len() == 0 { return "" }
+    let width: u64 = 0
+    for row in rows {
+        if row.len() > width { width = row.len() }
+    }
+    if width == 0 {
+        // Every row empty: render a one-column empty table body-less header.
+        return "|  |\n| --- |"
+    }
+    let out = std.bytes.Bytes.with_capacity(rows.len() * 32)
+    let r: u64 = 0
+    while r < rows.len() {
+        out.push_str("|")
+        let c: u64 = 0
+        while c < width {
+            let cell = if c < rows[r].len() { rows[r][c].clone() } else { "".clone() }
+            out.push_str(" ")
+            out.push_str(escape_table_cell(cell))
+            out.push_str(" |")
+            c = c + 1
+        }
+        if r == 0 {
+            out.push_str("\n|")
+            let k: u64 = 0
+            while k < width {
+                out.push_str(" --- |")
+                k = k + 1
+            }
+        }
+        if r + 1 < rows.len() { out.push_str("\n") }
+        r = r + 1
+    }
+    out.to_str() ?? ""
+}
+
+// ---- CSV / TSV -------------------------------------------------------------
+
+pub fn csv_parse(data: [u8], delim: u8) -> Option<Vec<Vec<str>>> {
+    let opts = csv.Options { delimiter: delim }
+    let cur = csv.Cursor.new(csv.bom_len(data), 1)
+    let rec = csv.OwnedRecord.new()
+    let rows = Vec.new<Vec<str>>()
+    let more = true
+    while more {
+        let row_opt = try { csv.Cursor.next_record(mut cur, data, opts, mut rec)? } catch { _ => return Option.None }
+        if row_opt is .None {
+            more = false
+            continue
+        }
+        if rec.len() == 0 { continue }
+        let row = Vec.new<str>()
+        let i: u64 = 0
+        while i < rec.len() {
+            let s = std.text.from_utf8_lossy(rec.field(i))
+            row.push(collapse_ws(s))
+            i = i + 1
+        }
+        rows.push(row)
+    }
+    Option.Some(rows)
+}
+
+pub fn csv_guess_delimiter(data: [u8]) -> u8 {
+    let has_quote = false
+    for i in 0..data.len() {
+        if data[i] == 34 { has_quote = true; break }
+    }
+    let _ = has_quote
+    for cand in [59u8, 9, 124, 44] {
+        let parsed = csv_parse(data, cand)
+        if parsed is .Some(rows) {
+            if rows.len() < 2 { continue }
+            let width = rows[0].len()
+            if width <= 1 { continue }
+            let same = true
+            for row in rows {
+                if row.len() != width { same = false }
+            }
+            if same { return cand }
+        }
+    }
+    44
+}
+
+pub fn extract_csv(path: str, data: [u8]) -> Attempt {
+    let ext = ext_lower(path)
+    let mut_delim: u8 = 44
+    if ext == ".tsv" { mut_delim = 9 }
+    let delim = if mut_delim == 44 && data.len() > 0 { csv_guess_delimiter(data) } else { mut_delim }
+    let parsed = csv_parse(data, delim)
+    let rows = match parsed {
+        .Some(r) => r,
+        .None => return Attempt.Failed { msg: "csv parse failed on $path" },
+    }
+    let nrows = rows.len()
+    let md = if nrows > 0 {
+        let t = render_table(rows)
+        "$t\n"
+    } else {
+        let stem = file_stem(path)
+        "# $stem\n\n_(empty file)_\n"
+    }
+    let extra = Vec.new<(str, str)>()
+    let nr = std.bytes.Bytes.new()
+    nr.push_u64(nrows)
+    extra.push(("rows".clone(), nr.to_str() ?? "0"))
+    let ds = std.bytes.Bytes.new()
+    ds.push_byte(delim)
+    extra.push(("delimiter".clone(), ds.to_str() ?? ","))
+    Attempt.Ok { e: Extracted { markdown: md, engine: "csv".clone(), pages: Option.None, word_count: word_count(md), warnings: Vec.new<str>(), extra: extra } }
+}
