@@ -1,0 +1,266 @@
+namespace cam
+
+// Plain-text, Markdown and RTF engines.
+
+pub fn read_text_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+pub fn longest_backtick_run(s: str) -> u64 {
+    let best: u64 = 0
+    let run: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 96 {
+            run = run + 1
+            if run > best { best = run }
+        } else {
+            run = 0
+        }
+    }
+    best
+}
+
+pub fn extract_plaintext(path: str, data: [u8]) -> Attempt needs { std.sys.Fs } {
+    let _ = data
+    let text = try { read_text_lossy(path)? } catch { std.sys.IoError { .. } => return Attempt.Failed { msg: "cannot read ${base_name(path)}" } }
+    let longest = longest_backtick_run(text)
+    let fence_len = if longest + 1 > 3 { longest + 1 } else { 3 }
+    let fence = "`".repeat(fence_len)
+    let stem = file_stem(path)
+    let md = "# $stem\n\n$fence\n${trim_end_ws(text)}\n$fence\n"
+    Attempt.Ok { e: Extracted { markdown: md, engine: "plaintext".clone(), pages: Option.None, word_count: word_count(text), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}
+
+pub fn extract_markdown(path: str, data: [u8]) -> Attempt needs { std.sys.Fs } {
+    let _ = data
+    let text = try { read_text_lossy(path)? } catch { std.sys.IoError { .. } => return Attempt.Failed { msg: "cannot read ${base_name(path)}" } }
+    let wc = word_count(text)
+    let md = "${trim_end_ws(text)}\n"
+    Attempt.Ok { e: Extracted { markdown: md, engine: "markdown-passthrough".clone(), pages: Option.None, word_count: wc, warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}
+
+// ---- RTF ------------------------------------------------------------------
+
+pub fn cp1252_to_utf8(code: u64) -> str {
+    // ASCII and Latin-1 pass through as UTF-8; the 0x80..0x9F Windows range
+    // falls back to the matching code point (a small approximation of cp1252).
+    if code < 128 {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(code.to_u8())
+        return b.to_str() ?? ""
+    }
+    let b = std.bytes.Bytes.new()
+    if code < 0x800 {
+        b.push_byte(0xC0 | (code >> 6).to_u8())
+        b.push_byte(0x80 | (code & 0x3F).to_u8())
+    } else if code <= 0xFFFF {
+        b.push_byte(0xE0 | (code >> 12).to_u8())
+        b.push_byte(0x80 | ((code >> 6) & 0x3F).to_u8())
+        b.push_byte(0x80 | (code & 0x3F).to_u8())
+    } else {
+        b.push_byte(0xF0 | (code >> 18).to_u8())
+        b.push_byte(0x80 | ((code >> 12) & 0x3F).to_u8())
+        b.push_byte(0x80 | ((code >> 6) & 0x3F).to_u8())
+        b.push_byte(0x80 | (code & 0x3F).to_u8())
+    }
+    b.to_str() ?? "\u{FFFD}"
+}
+
+@derive(Copy)
+struct RtfGroupState {
+    skip: bool,
+    uc: u64,
+}
+
+fn is_rtf_dest_skip(word: str) -> bool {
+    if word == "fonttbl" || word == "colortbl" || word == "stylesheet" || word == "info" { return true }
+    if word == "pict" || word == "object" || word == "header" || word == "footer" { return true }
+    if word == "footnote" || word == "annotation" || word == "field" || word == "fldinst" { return true }
+    if word == "generator" || word == "listtable" || word == "listoverridetable" { return true }
+    if word == "revtbl" || word == "rsidtbl" || word == "themedata" || word == "colorschememapping" { return true }
+    if word == "latentstyles" || word == "datastore" || word == "xmlnstbl" { return true }
+    if word == "pntext" || word == "fldrslt" { return false }
+    false
+}
+
+// Strip RTF control words into readable text.
+pub fn rtf_to_text(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let stack = Vec.new<RtfGroupState>()
+    let cur = RtfGroupState { skip: false, uc: 1 }
+    let i: u64 = 0
+    let pending_skip_chars: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == 123 {
+            i = i + 1
+            let next_skip = cur.skip
+            // {\* ...} ignorable destination group
+            if i < raw.len() && raw.byte(i) == 92 && i + 1 < raw.len() && raw.byte(i + 1) == 42 {
+                next_skip = true
+                i = i + 2
+            }
+            stack.push(RtfGroupState { skip: next_skip, uc: cur.uc })
+            cur = RtfGroupState { skip: next_skip, uc: cur.uc }
+            continue
+        }
+        if c == 125 {
+            if stack.len() > 0 {
+                let prev = stack.pop() ?? cur
+                cur = prev
+            }
+            i = i + 1
+            continue
+        }
+        if c == 92 {
+            i = i + 1
+            if i >= raw.len() { break }
+            let n = raw.byte(i)
+            // Escaped literals.
+            if n == 92 || n == 123 || n == 125 {
+                if !cur.skip && pending_skip_chars == 0 {
+                    out.push_byte(n)
+                }
+                if pending_skip_chars > 0 { pending_skip_chars = pending_skip_chars - 1 }
+                i = i + 1
+                continue
+            }
+            if n == 42 { i = i + 1; continue }
+            if n == 39 {
+                // \'hh
+                if i + 2 < raw.len() {
+                    let hi = hex_val(raw.byte(i + 1))
+                    let lo = hex_val(raw.byte(i + 2))
+                    if hi >= 0 && lo >= 0 {
+                        if !cur.skip && pending_skip_chars == 0 {
+                            out.push_str(cp1252_to_utf8(hi.to_u64() * 16 + lo.to_u64()))
+                        }
+                        if pending_skip_chars > 0 { pending_skip_chars = pending_skip_chars - 1 }
+                    }
+                    i = i + 3
+                    continue
+                }
+                i = i + 1
+                continue
+            }
+            if n == 10 || n == 13 { i = i + 1; continue }
+            // Control symbol (tilde, dash, underscore, colon, pipe).
+            if n < 97 && !(n >= 65 && n <= 90) && !(n >= 48 && n <= 57) {
+                if !cur.skip && pending_skip_chars == 0 {
+                    if n == 126 { out.push_byte(32) }
+                    else if n == 95 { out.push_byte(45) }
+                    else if n == 45 { }
+                }
+                if pending_skip_chars > 0 { pending_skip_chars = pending_skip_chars - 1 }
+                i = i + 1
+                continue
+            }
+            // Control word.
+            let ws = i
+            while i < raw.len() {
+                let b = raw.byte(i)
+                if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) { i = i + 1 } else { break }
+            }
+            let word = raw[ws..i].clone()
+            let neg = i < raw.len() && raw.byte(i) == 45
+            if neg { i = i + 1 }
+            let ns = i
+            while i < raw.len() {
+                let b = raw.byte(i)
+                if b >= 48 && b <= 57 { i = i + 1 } else { break }
+            }
+            let param = if i > ns {
+                let parsed = std.num.parse_u64(raw[ns..i].clone()) ?? 0
+                if neg { -(parsed.to_i64()) } else { parsed.to_i64() }
+            } else {
+                0
+            }
+            // Optional single space delimiter is consumed.
+            if i < raw.len() && raw.byte(i) == 32 { i = i + 1 }
+            if word == "uc" {
+                if param >= 0 { cur = RtfGroupState { skip: cur.skip, uc: param.to_u64() } }
+                continue
+            }
+            if is_rtf_dest_skip(word) {
+                cur = RtfGroupState { skip: true, uc: cur.uc }
+                continue
+            }
+            if cur.skip { continue }
+            if word == "par" || word == "line" || word == "sect" {
+                out.push_str("\n")
+            } else if word == "tab" {
+                out.push_str("\t")
+            } else if word == "u" {
+                if param < 0 {
+                    out.push_str(cp1252_to_utf8(param.to_u64() + 65536))
+                } else {
+                    out.push_str(cp1252_to_utf8(param.to_u64()))
+                }
+                pending_skip_chars = cur.uc
+            } else if word == "emdash" {
+                out.push_str("\u{2014}")
+            } else if word == "endash" {
+                out.push_str("\u{2013}")
+            } else if word == "bullet" {
+                out.push_str("-")
+            } else if word == "lquote" {
+                out.push_str("'")
+            } else if word == "rquote" {
+                out.push_str("'")
+            } else if word == "ldblquote" || word == "rdblquote" {
+                out.push_str("\"")
+            }
+            continue
+        }
+        if c == 10 || c == 13 {
+            i = i + 1
+            continue
+        }
+        if !cur.skip {
+            if pending_skip_chars > 0 {
+                pending_skip_chars = pending_skip_chars - 1
+            } else {
+                out.push_byte(c)
+            }
+        }
+        i = i + 1
+    }
+    collapse_blank_lines(out.to_str() ?? "")
+}
+
+fn hex_val(c: u8) -> i64 {
+    if c >= 48 && c <= 57 { return (c - 48).to_i64() }
+    if c >= 65 && c <= 70 { return (c - 55).to_i64() }
+    if c >= 97 && c <= 102 { return (c - 87).to_i64() }
+    -1
+}
+
+// Trim each line, drop lines that are empty around paragraph joins, and cap
+// runs of blank lines at one.
+pub fn collapse_blank_lines(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let blank_run = false
+    for line in s.split("\n") {
+        let t = trim_ws(line)
+        if t.is_empty() {
+            if !blank_run && out.len() > 0 { out.push_str("\n") }
+            blank_run = true
+        } else {
+            if out.len() > 0 && !blank_run { out.push_str("\n") }
+            out.push_str(t)
+            blank_run = false
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn extract_rtf_strip(path: str, data: [u8]) -> Attempt needs { std.sys.Fs } {
+    let _ = data
+    let raw = try { read_text_lossy(path)? } catch { std.sys.IoError { .. } => return Attempt.Failed { msg: "cannot read ${base_name(path)}" } }
+    let text = rtf_to_text(raw)
+    let trimmed = trim_ws(text)
+    let stem = file_stem(path)
+    let md = "# $stem\n\n$trimmed\n"
+    Attempt.Ok { e: Extracted { markdown: md, engine: "rtf".clone(), pages: Option.None, word_count: word_count(trimmed), warnings: Vec.new<str>(), extra: Vec.new<(str, str)>() } }
+}

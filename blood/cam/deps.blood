@@ -1,0 +1,204 @@
+namespace cam
+
+// Optional dependency discovery and installation (`cam deps`).
+//
+// The Blood binary works with no external tools for text, Markdown, CSV,
+// HTML, vCard, RTF, EPUB, DOCX, XLSX, PPTX, ODF and text-bearing PDF files.
+// These optional helpers widen coverage:
+//   tesseract  OCR for images and scanned PDFs
+//   pdftoppm   rasterizes PDF pages for the OCR path (poppler)
+//   pandoc     higher-fidelity RTF conversion
+//   anydoc     legacy binary Office (.doc/.xls/.ppt) and fast OOXML/PDF
+
+pub struct DepSpec {
+    name: str,
+    purpose: str,
+    apt: str,
+    dnf: str,
+    pacman: str,
+    brew: str,
+    npm: str,
+    url: str,
+}
+
+pub fn dep_specs() -> Vec<DepSpec> {
+    let v = Vec.new<DepSpec>()
+    v.push(DepSpec {
+        name: "tesseract".clone(),
+        purpose: "OCR for images and scanned PDFs".clone(),
+        apt: "tesseract-ocr".clone(),
+        dnf: "tesseract".clone(),
+        pacman: "tesseract".clone(),
+        brew: "tesseract".clone(),
+        npm: "".clone(),
+        url: "https://github.com/UB-Mannheim/tesseract/wiki".clone(),
+    })
+    v.push(DepSpec {
+        name: "pdftoppm".clone(),
+        purpose: "rasterize PDF pages for OCR (poppler)".clone(),
+        apt: "poppler-utils".clone(),
+        dnf: "poppler-utils".clone(),
+        pacman: "poppler".clone(),
+        brew: "poppler".clone(),
+        npm: "".clone(),
+        url: "https://poppler.freedesktop.org/".clone(),
+    })
+    v.push(DepSpec {
+        name: "pandoc".clone(),
+        purpose: "higher-fidelity RTF conversion".clone(),
+        apt: "pandoc".clone(),
+        dnf: "pandoc".clone(),
+        pacman: "pandoc-cli".clone(),
+        brew: "pandoc".clone(),
+        npm: "".clone(),
+        url: "https://pandoc.org/installing.html".clone(),
+    })
+    v.push(DepSpec {
+        name: "anydoc".clone(),
+        purpose: "legacy .doc/.xls/.ppt and fast Office/PDF conversion".clone(),
+        apt: "".clone(),
+        dnf: "".clone(),
+        pacman: "".clone(),
+        brew: "".clone(),
+        npm: "@firecrawl/anydoc".clone(),
+        url: "https://www.npmjs.com/package/@firecrawl/anydoc".clone(),
+    })
+    v
+}
+
+pub fn find_on_path(prog: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_var = std.sys.Env.var("PATH") ?? ""
+    if path_var.is_empty() { return Option.None }
+    for dir in path_var.split(":") {
+        let d = trim_ws(dir)
+        if d.is_empty() { continue }
+        let cand = path_join(d, prog)
+        if std.sys.Fs.exists(cand.clone()) ?? false {
+            return Option.Some(cand)
+        }
+        // Windows: try common executable suffixes.
+        let cand_exe = path_join(d, "$prog.exe")
+        if std.sys.Fs.exists(cand_exe.clone()) ?? false {
+            return Option.Some(cand_exe)
+        }
+    }
+    Option.None
+}
+
+pub fn is_macos() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("OSTYPE") is .Some(v) {
+        if ascii_lower(v).contains("darwin") { return true }
+    }
+    if find_on_path("brew") is .Some(_) { return true }
+    false
+}
+
+pub fn is_windows() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("OS") is .Some(v) {
+        if ascii_lower(v) == "windows_nt" { return true }
+    }
+    false
+}
+
+pub fn linux_pkg_manager() -> str needs { std.sys.Env, std.sys.Fs } {
+    if find_on_path("apt-get") is .Some(_) { return "apt".clone() }
+    if find_on_path("dnf") is .Some(_) { return "dnf".clone() }
+    if find_on_path("pacman") is .Some(_) { return "pacman".clone() }
+    if find_on_path("zypper") is .Some(_) { return "zypper".clone() }
+    "unknown".clone()
+}
+
+// The install command for one dependency on this machine, as an argv the
+// caller prints or runs. Empty when no command applies.
+pub fn dep_install_argv(spec: DepSpec, mgr: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let argv = Vec.new<str>()
+    if is_macos() {
+        if !spec.brew.is_empty() {
+            argv.push("brew".clone())
+            argv.push("install".clone())
+            argv.push(spec.brew.clone())
+        }
+        return argv
+    }
+    if is_windows() {
+        if !spec.npm.is_empty() {
+            argv.push("npm".clone())
+            argv.push("install".clone())
+            argv.push("-g".clone())
+            argv.push(spec.npm.clone())
+        }
+        return argv
+    }
+    // Linux: prefer npm for npm-only tools, else the system package manager.
+    if spec.apt.is_empty() && !spec.npm.is_empty() {
+        argv.push("npm".clone())
+        argv.push("install".clone())
+        argv.push("-g".clone())
+        argv.push(spec.npm.clone())
+        return argv
+    }
+    if mgr == "apt" {
+        argv.push("sudo".clone())
+        argv.push("apt-get".clone())
+        argv.push("install".clone())
+        argv.push("-y".clone())
+        argv.push(spec.apt.clone())
+    } else if mgr == "dnf" {
+        argv.push("sudo".clone())
+        argv.push("dnf".clone())
+        argv.push("install".clone())
+        argv.push("-y".clone())
+        argv.push(spec.dnf.clone())
+    } else if mgr == "pacman" {
+        argv.push("sudo".clone())
+        argv.push("pacman".clone())
+        argv.push("-S".clone())
+        argv.push("--noconfirm".clone())
+        argv.push(spec.pacman.clone())
+    } else if mgr == "zypper" {
+        argv.push("sudo".clone())
+        argv.push("zypper".clone())
+        argv.push("--non-interactive".clone())
+        argv.push("install".clone())
+        argv.push(spec.apt.clone())
+    } else if !spec.npm.is_empty() {
+        argv.push("npm".clone())
+        argv.push("install".clone())
+        argv.push("-g".clone())
+        argv.push(spec.npm.clone())
+    }
+    argv
+}
+
+pub fn run_install_argv(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    if argv.len() == 0 { return false }
+    let cmd = std.sys.command(argv[0].clone())
+    let k: u64 = 1
+    while k < argv.len() {
+        std.sys.arg(mut cmd, argv[k].clone())
+        k = k + 1
+    }
+    let run = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return false, std.sys.Nonzero { .. } => return false }
+    let _ = run
+    true
+}
+
+// JSON for one dependency status line; also used by `cam deps --json`.
+pub fn deps_json_status(spec: DepSpec, found: Option<str>, hint: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"name\": ")
+    std.json.push_str(mut out, spec.name)
+    out.push_str(", \"purpose\": ")
+    std.json.push_str(mut out, spec.purpose)
+    out.push_str(", \"installed\": ")
+    if found is .Some(_) { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(", \"path\": ")
+    match found {
+        .Some(p) => std.json.push_str(mut out, p),
+        .None => out.push_str("null"),
+    }
+    out.push_str(", \"hint\": ")
+    std.json.push_str(mut out, hint)
+    out.push_str("}")
+    out.to_str() ?? ""
+}

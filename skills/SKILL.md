@@ -64,9 +64,11 @@ rewrite), do NOT invoke this skill.
 
 ## How to invoke
 
-This skill drives a single CLI command, `convert-anything-md`, that is
-installed once via `uv tool install ./src` from the repo root. The CLI is
-cross-platform and works identically on macOS, Linux, and Windows.
+This skill drives a single CLI command, `convert-anything-md` (alias `cam`),
+a native binary built from the Blood package in `blood/cam`. Release binaries
+are attached to the repository's GitHub releases; the Python package in `src/`
+remains as the parity oracle. The CLI is cross-platform and works identically
+on macOS, Linux, and Windows.
 
 ### Step 1 — Verify the CLI is installed
 
@@ -76,27 +78,25 @@ Run:
 convert-anything-md --version
 ```
 
-If it prints a version (e.g. `convert-anything-md 1.5.0`), skip to Step 3.
+If it prints a version (e.g. `convert-anything-md 2.0.0`), skip to Step 3.
 If the command is not found, proceed to Step 2.
 
 ### Step 2 — Install (first-time only)
 
-Prefer `uv`. If it isn't installed, follow the official Astral
-instructions at https://docs.astral.sh/uv/getting-started/installation/
-(covers macOS, Linux, and Windows).
-
-Then, from the repo root:
+Download the matching release binary (for Linux x86-64:
+`cam-linux-x64` from the latest GitHub release) and install it:
 
 ```
-uv tool install ./src
+install -m 0755 cam-linux-x64 ~/.local/bin/convert-anything-md
+ln -sf ~/.local/bin/convert-anything-md ~/.local/bin/cam
 ```
 
-If `uv` is unavailable, the bundled cross-platform installer detects
-`uv` → `pipx` → `pip --user` automatically:
+Or build from source with the Blood toolchain: `cd blood/cam &&
+blood build --release -o cam`.
 
-```
-python3 ./src/scripts/install.py
-```
+Optional helpers (OCR, scanned PDFs, legacy Office, RTF fidelity) are
+installed by the CLI itself: `cam deps --install`. Pure-Blood engines cover
+the common formats without them.
 
 After install, re-check with `convert-anything-md --version`.
 
@@ -135,7 +135,7 @@ The CLI emits a JSON object like:
 ```json
 {
   "tool": "convert-anything-md",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "output_dir": "/Users/example/Desktop",
   "summary": { "total": 2, "succeeded": 2, "failed": 0 },
   "results": [
@@ -144,12 +144,13 @@ The CLI emits a JSON object like:
       "kind": "pdf_text",
       "ok": true,
       "output": "/Users/example/Desktop/report.md",
-      "engine": "anydoc",
+      "engine": "docx",
       "pages": 42,
       "word_count": 9847,
       "duration_ms": 32,
       "warnings": [],
-      "fallback_chain": ["anydoc"]
+      "fallback_chain": ["docx"],
+      "error": null
     }
   ]
 }
@@ -223,7 +224,7 @@ convert-anything-md --json /tmp/receipt.png
 ```
 
 If Tesseract is missing, the CLI returns `ok: false` with a clear install
-hint. Forward that hint to the user and offer to install Tesseract for them
+hint. Forward that hint to the user and offer `cam deps --install` for them
 (one command per OS).
 
 ## Safety & constraints

@@ -1,0 +1,647 @@
+namespace cam
+
+// Command-line entry point: argument parsing, input resolution (globs and
+// recursive walks), output emission (human lines and the JSON envelope) and
+// exit codes 0/1/2.
+
+pub struct CliOpts {
+    json: bool,
+    quiet: bool,
+    verbose: bool,
+    dry_run: bool,
+    overwrite: bool,
+    recursive: bool,
+    no_frontmatter: bool,
+    list_engines: bool,
+    show_version: bool,
+    show_help: bool,
+    output_dir: Option<str>,
+    engine: Option<str>,
+    paths: Vec<str>,
+    error: Option<str>,
+}
+
+fn default_opts() -> CliOpts {
+    CliOpts {
+        json: false,
+        quiet: false,
+        verbose: false,
+        dry_run: false,
+        overwrite: false,
+        recursive: false,
+        no_frontmatter: false,
+        list_engines: false,
+        show_version: false,
+        show_help: false,
+        output_dir: Option.None,
+        engine: Option.None,
+        paths: Vec.new<str>(),
+        error: Option.None,
+    }
+}
+
+fn stdout(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+fn stderr_msg(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+pub fn usage_line() -> str {
+    "usage: convert-anything-md [-h] [--version] [-o OUTPUT_DIR] [--engine NAME] [--no-frontmatter] [--overwrite] [--dry-run] [-r] [--json] [-v] [-q] [--list-engines] [paths ...]"
+}
+
+pub fn help_text() -> str {
+    let s = usage_line()
+    let t = "\nConvert PDFs, Office files, web pages, eBooks, and images into high-quality Markdown files on your desktop. Hybrid router picks the best extractor per format with graceful fallbacks.\n\npositional arguments:\n  paths                 One or more files (or globs) to convert.\n\noptions:\n  -h, --help            show this help message and exit\n  --version             show program's version number and exit\n  -o, --output-dir DIR  Destination directory for the .md files (default: Desktop).\n  --engine NAME         Force a specific extractor (default routes automatically).\n  --no-frontmatter      Omit the YAML front-matter provenance header.\n  --overwrite           Overwrite existing .md files instead of using `name (1).md`.\n  --dry-run             Detect and extract, but don't write any .md files.\n  -r, --recursive       Walk directory inputs recursively.\n  --json                Emit a machine-readable JSON envelope instead of a human table.\n  -v, --verbose         Show per-file warnings and the full fallback chain.\n  -q, --quiet           Suppress the human-readable output. Has no effect with --json.\n  --list-engines        List every extractor name accepted by --engine and exit.\n\ncommands:\n  deps [--json] [--install]   Check (or install) optional helper tools: tesseract, pdftoppm, pandoc, anydoc.\n"
+    "$s$t"
+}
+
+// Split --flag=value into (flag, Some(value)).
+fn split_eq(arg: str) -> (str, Option<str>) {
+    let eq = find_first_byte(arg, 61)
+    if eq < 0 { return (arg.clone(), Option.None) }
+    let k = eq.to_u64()
+    (arg[0..k].clone(), Option.Some(arg[k + 1..arg.len()].clone()))
+}
+
+pub fn parse_cli(args: [str]) -> CliOpts {
+    let opts = default_opts()
+    let i: u64 = 0
+    let no_more_flags = false
+    while i < args.len() {
+        let arg = args[i].clone()
+        i = i + 1
+        if no_more_flags {
+            opts.paths.push(arg)
+            continue
+        }
+        if arg == "--" {
+            no_more_flags = true
+            continue
+        }
+        if arg == "-o" || arg == "--output-dir" {
+            if i >= args.len() {
+                opts.error = Option.Some("argument -o/--output-dir: expected one argument".clone())
+                return opts
+            }
+            opts.output_dir = Option.Some(args[i].clone())
+            i = i + 1
+            continue
+        }
+        if arg == "--engine" {
+            if i >= args.len() {
+                opts.error = Option.Some("argument --engine: expected one argument".clone())
+                return opts
+            }
+            opts.engine = Option.Some(args[i].clone())
+            i = i + 1
+            continue
+        }
+        let (flag, val) = split_eq(arg.clone())
+        if val is .Some(v) {
+            if flag == "--output-dir" {
+                opts.output_dir = Option.Some(v)
+                continue
+            }
+            if flag == "--engine" {
+                opts.engine = Option.Some(v)
+                continue
+            }
+            opts.error = Option.Some("unrecognized arguments: $arg".clone())
+            return opts
+        }
+        if arg == "--json" { opts.json = true; continue }
+        if arg == "-q" || arg == "--quiet" { opts.quiet = true; continue }
+        if arg == "-v" || arg == "--verbose" { opts.verbose = true; continue }
+        if arg == "--dry-run" { opts.dry_run = true; continue }
+        if arg == "--overwrite" { opts.overwrite = true; continue }
+        if arg == "-r" || arg == "--recursive" { opts.recursive = true; continue }
+        if arg == "--no-frontmatter" { opts.no_frontmatter = true; continue }
+        if arg == "--list-engines" { opts.list_engines = true; continue }
+        if arg == "--version" { opts.show_version = true; continue }
+        if arg == "-h" || arg == "--help" { opts.show_help = true; continue }
+        if arg.starts_with("-") && arg.len() > 1 {
+            opts.error = Option.Some("unrecognized arguments: $arg".clone())
+            return opts
+        }
+        opts.paths.push(arg)
+    }
+    opts
+}
+
+// ---- desktop directory -----------------------------------------------------
+
+fn xdg_desktop(home: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    let file = path_join(cfg, "user-dirs.dirs")
+    if !(std.sys.Fs.exists(file.clone()) ?? false) { return Option.None }
+    let text = try { read_text_lossy(file.clone())? } catch { std.sys.IoError { .. } => return Option.None }
+    for line in text.split("\n") {
+        let t = trim_ws(line)
+        if t.starts_with("XDG_DESKTOP_DIR=") {
+            let v = t[16..t.len()].clone()
+            let mut_val = if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2 { v[1..v.len() - 1].clone() } else { v }
+            mut_val = std.text.replace(mut_val.clone(), "$$HOME", home)
+            if !mut_val.is_empty() { return Option.Some(mut_val) }
+        }
+    }
+    Option.None
+}
+
+pub fn desktop_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let home = std.sys.home_dir() ?? ""
+    if is_windows() {
+        if std.sys.Env.var("USERPROFILE") is .Some(up) { return path_join(up, "Desktop") }
+        return path_join(home, "Desktop")
+    }
+    if is_macos() { return path_join(home, "Desktop") }
+    match xdg_desktop(home.clone()) {
+        .Some(d) => d,
+        .None => path_join(home, "Desktop"),
+    }
+}
+
+// ---- input resolution ------------------------------------------------------
+
+pub struct ResolvedInputs {
+    files: Vec<str>,
+    missing: Vec<str>,
+    directories: Vec<str>,
+}
+
+pub fn expand_tilde(p: str) -> str needs { std.sys.Env } {
+    if p == "~" { return std.sys.home_dir() ?? "" }
+    if p.starts_with("~/") {
+        let home = std.sys.home_dir() ?? ""
+        return "$home/${p[2..p.len()].clone()}"
+    }
+    p.clone()
+}
+
+pub fn current_dir() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var("PWD") is .Some(p) {
+        if !p.is_empty() { return p }
+    }
+    let cmd = std.sys.command("pwd")
+    let out = try { std.sys.Process.run(cmd)? } catch { std.sys.IoError { .. } => return ".", std.sys.Nonzero { .. } => return "." }
+    trim_ws(out.stdout.clone())
+}
+
+pub fn absolute_path(p: str) -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let ex = expand_tilde(p)
+    let abs = if ex.starts_with("/") { ex } else { path_join(current_dir(), ex) }
+    let norm = normalize_path(abs)
+    try { std.sys.Fs.resolve(norm.clone())? } catch { std.sys.IoError { .. } => norm }
+}
+
+fn push_unique(mut v: Vec<str>, p: str) {
+    if !v.contains(p) { v.push(p.clone()) }
+}
+
+pub fn has_glob_chars(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 42 || c == 63 || c == 91 { return true }
+    }
+    false
+}
+
+// Shell-style glob match for one path segment: * ? [abc] [a-z] [!...].
+pub fn glob_match(pat: str, name: str) -> bool {
+    glob_match_at(pat, 0, name, 0)
+}
+
+// Recursive matcher written as a loop plus bounded recursion on '*'.
+fn glob_match_at(pat: str, pi: u64, name: str, ni: u64) -> bool {
+    let p = pi
+    let n = ni
+    while p < pat.len() {
+        let c = pat.byte(p)
+        if c == 42 {
+            let mut_next = p + 1
+            while mut_next < pat.len() && pat.byte(mut_next) == 42 { mut_next = mut_next + 1 }
+            let k = n
+            let stop = false
+            while !stop {
+                if glob_match_at(pat, mut_next, name, k) { return true }
+                if k >= name.len() { stop = true } else { k = k + 1 }
+            }
+            return false
+        }
+        if n >= name.len() { return false }
+        if c == 63 {
+            p = p + 1
+            n = n + 1
+            continue
+        }
+        if c == 91 {
+            let close = find_first_byte(pat[p..pat.len()], 93)
+            if close < 0 { return false }
+            let cls = pat[p + 1..p + close.to_u64()].clone()
+            let ch = name.byte(n)
+            if !class_matches(cls, ch) { return false }
+            p = p + close.to_u64() + 1
+            n = n + 1
+            continue
+        }
+        if c != name.byte(n) { return false }
+        p = p + 1
+        n = n + 1
+    }
+    n == name.len()
+}
+
+fn class_matches(cls: str, ch: u8) -> bool {
+    let negate = cls.len() > 0 && (cls.byte(0) == 33 || cls.byte(0) == 94)
+    let start: u64 = if negate { 1 } else { 0 }
+    let hit = false
+    let k = start
+    while k < cls.len() {
+        if k + 2 < cls.len() && cls.byte(k + 1) == 45 {
+            if ch >= cls.byte(k) && ch <= cls.byte(k + 2) { hit = true }
+            k = k + 3
+        } else {
+            if ch == cls.byte(k) { hit = true }
+            k = k + 1
+        }
+    }
+    if negate { !hit } else { hit }
+}
+
+fn glob_expand(pattern: str) -> Vec<str> needs { std.sys.Host } {
+    let out = Vec.new<str>()
+    let ex = expand_tilde(pattern)
+    let base = if ex.starts_with("/") { "/".clone() } else { current_dir() }
+    let segs = ex.split("/")
+    let candidates = Vec.new<str>()
+    candidates.push(base)
+    for seg in segs {
+        if seg.is_empty() || seg == "." { continue }
+        let next = Vec.new<str>()
+        if seg == "**" {
+            for c in candidates {
+                push_unique(mut next, c.clone())
+                let walked = try { std.fs_ops.walk_dir(c.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.fs_ops.WalkEntry>() }
+                for w in walked { push_unique(mut next, w.path.clone()) }
+            }
+        } else if has_glob_chars(seg) {
+            for c in candidates {
+                let entries = try { std.sys.Fs.list(c.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+                for e in entries {
+                    if glob_match(seg.clone(), e.name.clone()) {
+                        push_unique(mut next, path_join(c.clone(), e.name.clone()))
+                    }
+                }
+            }
+        } else {
+            for c in candidates {
+                let cand = path_join(c.clone(), seg.clone())
+                if std.sys.Fs.exists(cand.clone()) ?? false { push_unique(mut next, cand) }
+            }
+        }
+        candidates = next
+    }
+    for c in candidates {
+        if std.sys.Fs.exists(c.clone()) ?? false { out.push(c.clone()) }
+    }
+    out.sort()
+    out
+}
+
+fn skip_component(part: str) -> bool {
+    if part.is_empty() { return false }
+    if part.starts_with(".") { return true }
+    if part == "__pycache__" || part == "node_modules" || part == "venv" { return true }
+    false
+}
+
+fn collect_directory_files(directory: str, mut files: Vec<str>) needs { std.sys.Fs } {
+    let walked = try { std.fs_ops.walk_dir(directory.clone())? } catch { std.sys.IoError { .. } => return }
+    let base_prefix = if directory.ends_with("/") { directory.clone() } else { "$directory/" }
+    let collected = Vec.new<str>()
+    for w in walked {
+        if w.is_dir { continue }
+        if !w.path.starts_with(base_prefix) { continue }
+        let rel = w.path[base_prefix.len()..w.path.len()].clone()
+        let skip = false
+        for part in rel.split("/") {
+            if skip_component(part) { skip = true }
+        }
+        if skip { continue }
+        if !known_ext(ext_lower(w.path.clone())) { continue }
+        let abs = try { std.sys.Fs.resolve(w.path.clone())? } catch { std.sys.IoError { .. } => w.path.clone() }
+        collected.push(abs)
+    }
+    collected.sort()
+    for c in collected { push_unique(mut files, c) }
+}
+
+pub fn resolve_inputs(raw_paths: [str], recursive: bool) -> ResolvedInputs needs { std.sys.Host } {
+    let files = Vec.new<str>()
+    let missing = Vec.new<str>()
+    let directories = Vec.new<str>()
+    for raw in raw_paths {
+        let ex = expand_tilde(raw.clone())
+        if std.sys.Fs.exists(ex.clone()) ?? false {
+            let s = try { std.sys.Fs.stat(ex.clone())? } catch { std.sys.IoError { .. } => continue }
+            if s.kind is .Dir {
+                if recursive {
+                    collect_directory_files(ex.clone(), mut files)
+                } else {
+                    push_unique(mut directories, absolute_path(raw.clone()))
+                }
+            } else {
+                push_unique(mut files, absolute_path(raw.clone()))
+            }
+            continue
+        }
+        if has_glob_chars(ex.clone()) {
+            let matches = glob_expand(ex.clone())
+            if matches.len() == 0 {
+                missing.push(raw.clone())
+                continue
+            }
+            for m in matches {
+                let s2 = try { std.sys.Fs.stat(m.clone())? } catch { std.sys.IoError { .. } => continue }
+                if s2.kind is .Dir {
+                    if recursive { collect_directory_files(m.clone(), mut files) }
+                    else { push_unique(mut directories, absolute_path(m.clone())) }
+                } else {
+                    push_unique(mut files, absolute_path(m.clone()))
+                }
+            }
+            continue
+        }
+        missing.push(raw.clone())
+    }
+    ResolvedInputs { files: files, missing: missing, directories: directories }
+}
+
+// ---- output formatting -----------------------------------------------------
+
+fn json_outcome(o: Outcome) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("    {\n      \"source\": ")
+    std.json.push_str(mut out, o.source.clone())
+    out.push_str(",\n      \"kind\": ")
+    std.json.push_str(mut out, kind_name(o.kind))
+    out.push_str(",\n      \"ok\": ")
+    if o.ok { out.push_str("true") } else { out.push_str("false") }
+    out.push_str(",\n      \"output\": ")
+    match o.output {
+        .Some(p) => std.json.push_str(mut out, p),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\n      \"engine\": ")
+    std.json.push_str(mut out, o.engine.clone())
+    out.push_str(",\n      \"pages\": ")
+    match o.pages {
+        .Some(n) => {
+            let b = std.bytes.Bytes.new()
+            b.push_u64(n)
+            out.push_str(b.to_str() ?? "0")
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\n      \"word_count\": ")
+    let wb = std.bytes.Bytes.new()
+    wb.push_u64(o.word_count)
+    out.push_str(wb.to_str() ?? "0")
+    out.push_str(",\n      \"duration_ms\": ")
+    let db = std.bytes.Bytes.new()
+    db.push_u64(o.duration_ms)
+    out.push_str(db.to_str() ?? "0")
+    out.push_str(",\n      \"warnings\": [")
+    let wi: u64 = 0
+    for w in o.warnings {
+        if wi > 0 { out.push_str(", ") }
+        std.json.push_str(mut out, w)
+        wi = wi + 1
+    }
+    out.push_str("],\n      \"fallback_chain\": [")
+    let fi: u64 = 0
+    for f in o.fallback_chain {
+        if fi > 0 { out.push_str(", ") }
+        std.json.push_str(mut out, f)
+        fi = fi + 1
+    }
+    out.push_str("],\n      \"error\": ")
+    match o.error {
+        .Some(e) => std.json.push_str(mut out, e),
+        .None => out.push_str("null"),
+    }
+    out.push_str("\n    }")
+    out.to_str() ?? ""
+}
+
+fn emit_json(outcomes: [Outcome], output_dir: str) needs { std.sys.Stdio } {
+    let succeeded: u64 = 0
+    for o in outcomes { if o.ok { succeeded = succeeded + 1 } }
+    let total = outcomes.len()
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("{\n  \"tool\": ")
+    std.json.push_str(mut out, TOOL)
+    out.push_str(",\n  \"version\": ")
+    std.json.push_str(mut out, VERSION)
+    out.push_str(",\n  \"output_dir\": ")
+    std.json.push_str(mut out, output_dir)
+    out.push_str(",\n  \"summary\": {\n    \"total\": ")
+    let b = std.bytes.Bytes.new()
+    b.push_u64(total)
+    out.push_str(b.to_str() ?? "0")
+    out.push_str(",\n    \"succeeded\": ")
+    let b2 = std.bytes.Bytes.new()
+    b2.push_u64(succeeded)
+    out.push_str(b2.to_str() ?? "0")
+    out.push_str(",\n    \"failed\": ")
+    let b3 = std.bytes.Bytes.new()
+    b3.push_u64(total - succeeded)
+    out.push_str(b3.to_str() ?? "0")
+    out.push_str("\n  },\n  \"results\": [")
+    let idx: u64 = 0
+    for o in outcomes {
+        if idx > 0 { out.push_str(",") }
+        out.push_str("\n")
+        out.push_str(json_outcome(o))
+        idx = idx + 1
+    }
+    if total > 0 { out.push_str("\n  ") }
+    out.push_str("]\n}\n")
+    stdout(out.to_str() ?? "")
+}
+
+fn tenths(ms: u64) -> str {
+    let t = (ms + 50) / 100
+    let whole = t / 10
+    let frac = t % 10
+    let b = std.bytes.Bytes.new()
+    b.push_u64(whole)
+    let w = b.to_str() ?? "0"
+    "$w.$frac"
+}
+
+fn emit_human(outcomes: [Outcome], verbose: bool) needs { std.sys.Stdio } {
+    for o in outcomes {
+        if o.ok {
+            let outstr = match o.output { .Some(p) => p, .None => "-".clone() }
+            let wc = std.bytes.Bytes.new()
+            wc.push_u64(o.word_count)
+            let wcs = wc.to_str() ?? "0"
+            stdout("OK  ${base_name(o.source.clone())} -> $outstr  (${o.engine}, $wcs words, ${tenths(o.duration_ms)}s)\n")
+        } else {
+            let e = match o.error { .Some(m) => m, .None => "unknown error".clone() }
+            stderr_msg("ERR ${base_name(o.source.clone())}: $e")
+        }
+        if verbose {
+            if o.fallback_chain.len() > 0 {
+                let chain = std.text.join(o.fallback_chain.clone(), " -> ")
+                stdout("    chain: $chain\n")
+            }
+            for w in o.warnings { stdout("    ! $w\n") }
+        }
+    }
+}
+
+fn has_arg(args: [str], flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+
+// ---- deps command ----------------------------------------------------------
+
+fn run_deps(args: [str]) -> u8 needs { std.sys.Host } {
+    let want_json = has_arg(args, "--json")
+    let install = has_arg(args, "--install")
+    let mgr = linux_pkg_manager()
+    let specs = dep_specs()
+    let statuses = Vec.new<str>()
+    let missing: u64 = 0
+    for spec in specs {
+        let mut_found = find_on_path(spec.name.clone())
+        let argv = dep_install_argv(spec.clone(), mgr.clone())
+        let hint = if argv.len() > 0 { std.text.join(argv.clone(), " ") } else { spec.url.clone() }
+        if mut_found is .None && install {
+            if argv.len() > 0 {
+                let _ = run_install_argv(argv.clone())
+                mut_found = find_on_path(spec.name.clone())
+            }
+        }
+        if mut_found is .None { missing = missing + 1 }
+        statuses.push(deps_json_status(spec.clone(), mut_found.clone(), hint.clone()))
+        if !want_json {
+            match mut_found {
+                .Some(p) => stdout("  [ok]      ${spec.name}  $p\n"),
+                .None => {
+                    stdout("  [missing] ${spec.name}  ${spec.purpose}\n")
+                    stdout("            install: $hint\n")
+                },
+            }
+        }
+    }
+    if want_json {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"manager\": ")
+        std.json.push_str(mut out, mgr.clone())
+        out.push_str(", \"deps\": [")
+        let k: u64 = 0
+        for s in statuses {
+            if k > 0 { out.push_str(", ") }
+            out.push_str(s.clone())
+            k = k + 1
+        }
+        out.push_str("]}\n")
+        stdout(out.to_str() ?? "")
+    } else if install {
+        stdout("Installed where possible. $missing helper(s) still missing.\n")
+    } else if missing > 0 {
+        stdout("Optional helpers missing: $missing. Run `cam deps --install` to install them.\n")
+    } else {
+        stdout("All optional helpers are installed.\n")
+    }
+    if install && missing > 0 { return 1 }
+    0
+}
+
+// ---- main -----------------------------------------------------------------
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "deps" {
+        let rest = Vec.new<str>()
+        let k: u64 = 1
+        while k < args.len() {
+            rest.push(args[k].clone())
+            k = k + 1
+        }
+        return run_deps(rest.view_of())
+    }
+    let opts = parse_cli(args.view_of())
+    if opts.show_help {
+        stdout(help_text())
+        return 0
+    }
+    if opts.show_version {
+        stdout("$TOOL $VERSION\n")
+        return 0
+    }
+    if opts.list_engines {
+        stdout("Available extractors (use with --engine):\n")
+        for name in extractor_names() {
+            stdout("  $name\n")
+        }
+        return 0
+    }
+    if opts.error is .Some(msg) {
+        stderr_msg(usage_line())
+        stderr_msg("convert-anything-md: error: $msg")
+        return 2
+    }
+    if opts.paths.len() == 0 {
+        stderr_msg(usage_line())
+        stderr_msg("convert-anything-md: error: the following arguments are required: paths")
+        return 2
+    }
+    let output_dir: Option<str> = match opts.output_dir {
+        .Some(d) => Option.Some(absolute_path(d)),
+        .None => Option.None,
+    }
+    let resolved = resolve_inputs(opts.paths.view_of(), opts.recursive)
+    if resolved.files.len() == 0 && resolved.missing.len() == 0 && resolved.directories.len() == 0 {
+        stderr_msg("[error] no input files matched.")
+    }
+    for m in resolved.missing {
+        stderr_msg("[error] not found: $m")
+    }
+    for d in resolved.directories {
+        stderr_msg("[error] $d is a directory - pass --recursive to convert every supported file inside it, or use a glob like '$d/*.pdf'.")
+    }
+    let outcomes = Vec.new<Outcome>()
+    for f in resolved.files {
+        let o = convert_one(f.clone(), output_dir.clone(), !opts.no_frontmatter, opts.engine.clone(), opts.overwrite, opts.dry_run)
+        outcomes.push(o)
+    }
+    for raw in resolved.missing {
+        outcomes.push(failed_outcome(raw.clone(), FileKind.Unknown, "not found: $raw"))
+    }
+    for d in resolved.directories {
+        outcomes.push(failed_outcome(d.clone(), FileKind.Unknown, "$d is a directory - pass --recursive"))
+    }
+
+    let effective_dir = match output_dir {
+        .Some(d) => d,
+        .None => desktop_dir(),
+    }
+    if opts.json {
+        emit_json(outcomes.view_of(), effective_dir)
+    } else if !opts.quiet {
+        emit_human(outcomes.view_of(), opts.verbose)
+    }
+
+    let ok_count: u64 = 0
+    for o in outcomes { if o.ok { ok_count = ok_count + 1 } }
+    if ok_count == 0 { return 2 }
+    if ok_count < outcomes.len() { return 1 }
+    0
+}

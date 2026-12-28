@@ -1,0 +1,391 @@
+namespace cam
+
+// Unit tests for the cam Blood package. Run with `blood test`.
+
+fn attempt_is_ok(a: Attempt) -> bool {
+    match a {
+        .Ok { .. } => true,
+        _ => false,
+    }
+}
+
+fn zip_of(entries: [(str, str)]) -> Vec<u8> fails { zip.Error } {
+    let a = zip.Archive.new()
+    for pair in entries {
+        let (path, text) = pair
+        let plain = std.bytes.of_str(text)
+        zip.Archive.put(mut a, path.clone(), plain.view_of(), .Deflated)?
+    }
+    zip.Archive.to_bytes(a)
+}
+
+test "kind names round trip" {
+    assert kind_name(FileKind.PdfText) == "pdf_text"
+    assert kind_name(FileKind.PdfScanned) == "pdf_scanned"
+    assert kind_name(FileKind.Docx) == "docx"
+    assert kind_name(FileKind.Vcf) == "vcf"
+    assert kind_name(FileKind.Unknown) == "unknown"
+}
+
+test "extension table maps the documented formats" {
+    assert ext_kind(".pdf") == Option.Some(FileKind.PdfText)
+    assert ext_kind(".doc") == Option.Some(FileKind.Docx)
+    assert ext_kind(".pptx") == Option.Some(FileKind.Pptx)
+    assert ext_kind(".xlsb") == Option.Some(FileKind.Xlsx)
+    assert ext_kind(".odt") == Option.Some(FileKind.Odt)
+    assert ext_kind(".tsv") == Option.Some(FileKind.Csv)
+    assert ext_kind(".mdown") == Option.Some(FileKind.Markdown)
+    assert ext_kind(".log") == Option.Some(FileKind.Plaintext)
+    assert ext_kind(".webp") == Option.Some(FileKind.Image)
+    assert ext_kind(".vcf") == Option.Some(FileKind.Vcf)
+    assert ext_kind(".xyz").is_none()
+}
+
+test "path helpers" {
+    assert base_name("/a/b/report.pdf") == "report.pdf"
+    assert dir_name("/a/b/report.pdf") == "/a/b"
+    assert ext_lower("/a/B/REPORT.PDF") == ".pdf"
+    assert file_stem("/a/b/report.tar.gz") == "report.tar"
+    assert safe_stem("/a/we:ird  name?.docx") == "we_ird name_"
+    assert strip_counter("report (1)") == "report"
+    assert strip_counter("report (12)") == "report"
+    assert strip_counter("report (x)") == "report (x)"
+    assert normalize_path("/a//b/./c/../d") == "/a/b/d"
+    assert path_join("/tmp", "x.md") == "/tmp/x.md"
+}
+
+test "text helpers" {
+    assert word_count("  one two   three ") == 3
+    assert word_count("") == 0
+    assert collapse_ws("  a\t\tb\nc  ") == "a b c"
+    assert trim_ws("  hi \n") == "hi"
+    assert ascii_lower("MiXeD") == "mixed"
+}
+
+test "sha256 hex" {
+    assert sha256_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "markdown table pads and escapes" {
+    let rows = Vec.new<Vec<str>>()
+    let r1 = Vec.new<str>()
+    r1.push("a".clone()); r1.push("b|c".clone())
+    let r2 = Vec.new<str>()
+    r2.push("d".clone())
+    rows.push(r1); rows.push(r2)
+    let t = render_table(rows)
+    assert t == "| a | b\\|c |\n| --- | --- |\n| d |  |"
+}
+
+test "csv parses quoted fields and guesses delimiters" {
+    let data = std.bytes.of_str("name,note\nAda,\"hello, world\"\nGrace,plain\n")
+    let rows = match csv_parse(data.view_of(), 44) {
+        .Some(r) => r,
+        .None => Vec.new<Vec<str>>(),
+    }
+    assert rows.len() == 3
+    assert rows[1][1] == "hello, world"
+    let semi = std.bytes.of_str("a;b\n1;2\n3;4\n")
+    assert csv_guess_delimiter(semi.view_of()) == 59
+    let a = extract_csv("x.csv", data.view_of())
+    assert attempt_is_ok(a)
+    match a {
+        .Ok { e } => {
+            assert e.markdown.starts_with("| name | note |")
+            assert e.engine == "csv"
+        },
+        _ => assert false,
+    }
+}
+
+test "html converts headings links lists quotes code and tables" {
+    let html = "<html><head><title>T</title><style>p{color:red}</style></head><body><h1>Head</h1><p>Hello <a href=\"/x\">world</a> &amp; more</p><ul><li>One</li><li><b>Two</b></li></ul><blockquote><p>Quoted</p></blockquote><pre>code here</pre><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table><script>bad()</script></body></html>"
+    let md = html_to_markdown(html)
+    assert md.starts_with("# T")
+    assert md.contains("# Head")
+    assert md.contains("[world](/x)")
+    assert md.contains("& more")
+    assert md.contains("- One")
+    assert md.contains("**Two**")
+    assert md.contains("> Quoted")
+    assert md.contains("```\ncode here\n```")
+    assert md.contains("| A | B |")
+    assert md.contains("| 1 | 2 |")
+    assert !md.contains("bad()")
+    assert !md.contains("color:red")
+}
+
+test "html collapses whitespace and keeps spaces after closed emphasis" {
+    let md = html_to_markdown("<p>This is <b>bold</b> text.</p>")
+    assert md == "This is **bold** text."
+}
+
+test "html skips empty anchors" {
+    let md = html_to_markdown("<h2>Setup<a href=\"#setup\"></a></h2><p>Body</p>")
+    assert md.contains("## Setup")
+    assert !md.contains("[](#setup)")
+}
+
+test "glob matcher handles star question and classes" {
+    assert glob_match("*.pdf", "report.pdf")
+    assert !glob_match("*.pdf", "report.txt")
+    assert glob_match("report?.md", "report1.md")
+    assert glob_match("[a-c]x.txt", "bx.txt")
+    assert !glob_match("[!a-c]x.txt", "bx.txt")
+    assert glob_match("a*b*c", "axxbyyc")
+}
+
+test "vcard renders labels in canonical order" {
+    let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ada Lovelace\r\nN:Lovelace;Ada;;;\r\nTEL;TYPE=WORK:+1-555-0100\r\nEMAIL:ada@example.com\r\nEND:VCARD\r\n"
+    let text = unfold_vcard(card)
+    let props = parse_vcf_props(text.view_of())
+    let rendered = match render_vcard(props.view_of()) {
+        .Some(s) => s,
+        .None => "".clone(),
+    }
+    assert rendered.starts_with("## Ada Lovelace")
+    assert rendered.contains("- **Name:**")
+    assert rendered.contains("Family: Lovelace")
+    assert rendered.contains("Given: Ada")
+    assert rendered.contains("WORK")
+    assert rendered.contains("+1-555-0100")
+    assert rendered.contains("vCard Version: 3.0")
+}
+
+test "vcard rejects cards missing required fields" {
+    let card = "BEGIN:VCARD\r\nFN:No Version\r\nEND:VCARD\r\n"
+    let lines = unfold_vcard(card)
+    let props = parse_vcf_props(lines.view_of())
+    assert render_vcard(props.view_of()).is_none()
+}
+
+test "rtf strips control groups and keeps paragraphs" {
+    let rtf = "{\\rtf1\\ansi{\\fonttbl{\\f0 Times;}}\\pard Hello \\b bold\\b0\\par Second line\\par}"
+    let text = rtf_to_text(rtf)
+    assert text.contains("Hello")
+    assert text.contains("bold")
+    assert text.contains("Second line")
+    assert !text.contains("fonttbl")
+    assert !text.contains("Times")
+}
+
+test "docx extraction from a generated archive" {
+    let doc = r#"<?xml version="1.0"?><w:document xmlns:w="urn:w"><w:body><w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Title</w:t></w:r></w:p><w:p><w:r><w:t>Hello</w:t></w:r><w:r><w:t xml:space="preserve"> world</w:t></w:r></w:p><w:tbl><w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"#
+    let styles = r#"<?xml version="1.0"?><w:styles xmlns:w="urn:w"><w:style w:styleId="Heading1"><w:name w:val="heading 1"/></w:style></w:styles>"#
+    let entries = Vec.new<(str, str)>()
+    entries.push(("word/document.xml".clone(), doc.clone()))
+    entries.push(("word/styles.xml".clone(), styles.clone()))
+    let data = zip_of(entries.view_of()) ?? Vec.new<u8>()
+    let a = extract_docx("test.docx", data.view_of())
+    assert attempt_is_ok(a)
+    match a {
+        .Ok { e } => {
+            assert e.markdown.contains("# Title")
+            assert e.markdown.contains("Hello world")
+            assert e.markdown.contains("| A | B |")
+        },
+        _ => assert false,
+    }
+}
+
+test "xlsx extraction resolves shared strings and sparse cells" {
+    let wb = r#"<workbook><sheets><sheet name="Data" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+    let rels = r#"<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>"#
+    let shared = r#"<sst><si><t>Name</t></si><si><t>Bob</t></si></sst>"#
+    let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>42</v></c></row><row r="2"><c r="A2" t="s"><v>1</v></c><c r="C2"><v>7.0</v></c></row></sheetData></worksheet>"#
+    let entries = Vec.new<(str, str)>()
+    entries.push(("xl/workbook.xml".clone(), wb.clone()))
+    entries.push(("xl/_rels/workbook.xml.rels".clone(), rels.clone()))
+    entries.push(("xl/sharedStrings.xml".clone(), shared.clone()))
+    entries.push(("xl/worksheets/sheet1.xml".clone(), sheet.clone()))
+    let data = zip_of(entries.view_of()) ?? Vec.new<u8>()
+    let a = extract_xlsx("test.xlsx", data.view_of())
+    assert attempt_is_ok(a)
+    match a {
+        .Ok { e } => {
+            assert e.markdown.contains("## Data")
+            assert e.markdown.contains("| Name | 42 |")
+            assert e.markdown.contains("| Bob |  | 7 |")
+        },
+        _ => assert false,
+    }
+}
+
+test "pptx extraction numbers slides" {
+    let s1 = r#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Hello slide</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#
+    let entries = Vec.new<(str, str)>()
+    entries.push(("ppt/slides/slide1.xml".clone(), s1.clone()))
+    let data = zip_of(entries.view_of()) ?? Vec.new<u8>()
+    let a = extract_pptx("test.pptx", data.view_of())
+    assert attempt_is_ok(a)
+    match a {
+        .Ok { e } => {
+            assert e.pages == Option.Some(1u64)
+            assert e.markdown.contains("## Slide 1")
+            assert e.markdown.contains("Hello slide")
+        },
+        _ => assert false,
+    }
+}
+
+test "epub extraction walks the spine" {
+    let container = r#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#
+    let opf = r#"<package><metadata><dc:title>Book</dc:title><dc:creator>Ann</dc:creator></metadata><manifest><item id="c1" href="ch1.xhtml"/></manifest><spine><itemref idref="c1"/></spine></package>"#
+    let ch1 = "<html><body><h1>Chapter</h1><p>Body text.</p></body></html>"
+    let entries = Vec.new<(str, str)>()
+    entries.push(("mimetype".clone(), "application/epub+zip".clone()))
+    entries.push(("META-INF/container.xml".clone(), container.clone()))
+    entries.push(("OEBPS/content.opf".clone(), opf.clone()))
+    entries.push(("OEBPS/ch1.xhtml".clone(), ch1.clone()))
+    let data = zip_of(entries.view_of()) ?? Vec.new<u8>()
+    let a = extract_epub("book.epub", data.view_of())
+    assert attempt_is_ok(a)
+    match a {
+        .Ok { e } => {
+            assert e.markdown.contains("# Book")
+            assert e.markdown.contains("_by Ann_")
+            assert e.markdown.contains("## Chapter")
+            assert e.markdown.contains("Body text.")
+            assert e.pages == Option.Some(1u64)
+        },
+        _ => assert false,
+    }
+}
+
+test "odt extraction reads headings and tables" {
+    let content = r#"<office:document-content><office:body><office:text><text:h text:outline-level="2">Head</text:h><text:p>Para <text:s/>here</text:p><table:table><table:table-row><table:table-cell><text:p>A</text:p></table:table-cell><table:table-cell><text:p>B</text:p></table:table-cell></table:table-row></table:table></office:text></office:body></office:document-content>"#
+    let entries = Vec.new<(str, str)>()
+    entries.push(("content.xml".clone(), content.clone()))
+    let data = zip_of(entries.view_of()) ?? Vec.new<u8>()
+    let a = extract_odf("doc.odt", data.view_of(), FileKind.Odt)
+    assert attempt_is_ok(a)
+    match a {
+        .Ok { e } => {
+            assert e.markdown.contains("## Head")
+            assert e.markdown.contains("Para here")
+            assert e.markdown.contains("| A | B |")
+        },
+        _ => assert false,
+    }
+}
+
+test "magic detection classifies generated containers" {
+    let entries = Vec.new<(str, str)>()
+    entries.push(("word/document.xml".clone(), "<w:document/>".clone()))
+    let data = zip_of(entries.view_of()) ?? Vec.new<u8>()
+    assert bytes_start_with(data.view_of(), [80u8, 75, 3, 4])
+    assert detect_magic(data.view_of()) == FileKind.Docx
+    assert detect_magic(std.bytes.of_str("%PDF-1.7").view_of()) == FileKind.PdfText
+    assert detect_magic(std.bytes.of_str("{\\rtf1 hi").view_of()) == FileKind.Rtf
+}
+
+test "frontmatter is yaml fenced with provenance keys" {
+    provide { std.sys.Host } {
+        let chain = Vec.new<str>()
+        chain.push("docx".clone())
+        let warnings = Vec.new<str>()
+        let extra = Vec.new<(str, str)>()
+        let fm = build_frontmatter("/tmp/a b.docx", "a b.docx", "deadbeef", "docx", chain.view_of(), Option.Some(2u64), 10, 3, warnings.view_of(), extra.view_of())
+        assert fm.starts_with("---\nsource: /tmp/a b.docx\nsource_name: a b.docx\nsource_sha256: deadbeef\n")
+        assert fm.contains("converter: convert-anything-md@2.0.0")
+        assert fm.contains("fallback_chain:\n- docx\n")
+        assert fm.contains("pages: 2\n")
+        assert fm.contains("word_count: 10\n")
+        assert fm.ends_with("---\n\n")
+        let w = Vec.new<str>()
+        w.push("warn: thing".clone())
+        let fm2 = build_frontmatter("/x", "x", "ab", "html", chain.view_of(), Option.None, 0, 0, w.view_of(), extra.view_of())
+        assert fm2.contains("warnings:\n- \"warn: thing\"\n")
+        assert !fm2.contains("pages:")
+    }
+}
+
+test "timestamp looks like local ISO 8601" {
+    provide { std.sys.Host } {
+        let s = now_iso_local()
+        assert s.len() == 25
+        assert s.byte(4) == 45
+        assert s.byte(10) == 84
+        assert s.byte(19) == 43 || s.byte(19) == 45
+    }
+}
+
+test "json outcome emits the documented keys" {
+    let o = Outcome {
+        source: "/tmp/x.txt".clone(),
+        kind: FileKind.Plaintext,
+        ok: true,
+        output: Option.Some("/tmp/x.md".clone()),
+        engine: "plaintext".clone(),
+        pages: Option.None,
+        word_count: 4,
+        duration_ms: 12,
+        warnings: Vec.new<str>(),
+        fallback_chain: Vec.new<str>(),
+        error: Option.None,
+    }
+    let j = json_outcome(o)
+    assert j.contains("\"source\": \"/tmp/x.txt\"")
+    assert j.contains("\"kind\": \"plaintext\"")
+    assert j.contains("\"ok\": true")
+    assert j.contains("\"pages\": null")
+    assert j.contains("\"word_count\": 4")
+    assert j.contains("\"error\": null")
+}
+
+test "cli parser handles flags values and errors" {
+    let args = Vec.new<str>()
+    for a in ["--json", "-o", "/tmp/out", "--engine=html", "a.pdf", "b.txt"] { args.push(a.clone()) }
+    let o = parse_cli(args.view_of())
+    assert o.json
+    assert o.output_dir == Option.Some("/tmp/out".clone())
+    assert o.engine == Option.Some("html".clone())
+    assert o.paths.len() == 2
+    let bad = Vec.new<str>()
+    bad.push("--bogus".clone())
+    let ob = parse_cli(bad.view_of())
+    assert ob.error.is_some()
+    let none = Vec.new<str>()
+    let on = parse_cli(none.view_of())
+    assert on.paths.len() == 0
+}
+
+test "engine chains cover every kind" {
+    assert chain_for(FileKind.Docx).len() == 2
+    assert chain_for(FileKind.Html).len() == 1
+    assert chain_for(FileKind.Image)[0] == "tesseract"
+    assert chain_for(FileKind.Unknown).len() == 0
+    assert extractor_names().contains("pdf_ocr")
+    for name in extractor_names() {
+        let found = false
+        for kind in [FileKind.PdfText, FileKind.PdfScanned, FileKind.Docx, FileKind.Pptx, FileKind.Xlsx, FileKind.Odt, FileKind.Ods, FileKind.Odp, FileKind.Csv, FileKind.Html, FileKind.Epub, FileKind.Rtf, FileKind.Markdown, FileKind.Plaintext, FileKind.Image, FileKind.Vcf] {
+            if chain_for(kind).contains(name.clone()) { found = true }
+        }
+        assert found
+    }
+}
+
+test "override reorders the chain and warns when inapplicable" {
+    let chain = chain_for(FileKind.Pptx)
+    let warns = Vec.new<str>()
+    let re = reorder_chain(chain.clone(), Option.Some("anydoc".clone()), mut warns)
+    assert re[0] == "anydoc"
+    assert warns.len() == 0
+    let warns2 = Vec.new<str>()
+    let re2 = reorder_chain(chain.clone(), Option.Some("vcf".clone()), mut warns2)
+    assert re2[0] == "pptx"
+    assert warns2.len() == 1
+}
+
+test "unique candidate walks the numbering ladder" {
+    provide { std.sys.Host } {
+        let tmp = try { std.r#test.TempDir.with_prefix("camtest")? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let dir = tmp.path()
+        let stem = "report".clone()
+        assert unique_candidate(dir.clone(), stem.clone()) == Option.Some(path_join(dir.clone(), "report.md"))
+        let _ = try { std.sys.write_text(path_join(dir.clone(), "report.md"), "hi")? } catch { std.sys.IoError { .. } => () }
+        assert unique_candidate(dir.clone(), stem.clone()) == Option.Some(path_join(dir.clone(), "report (1).md"))
+        assert overwrite_candidate(dir.clone(), "report (1)".clone()) == path_join(dir.clone(), "report.md")
+        tmp.close_quiet()
+    }
+}

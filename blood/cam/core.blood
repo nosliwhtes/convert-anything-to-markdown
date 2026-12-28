@@ -1,0 +1,447 @@
+namespace cam
+
+// Core types and pure text/path helpers for the Blood rewrite of
+// convert-anything-md. No I/O lives here.
+
+pub const VERSION: str = "2.0.0"
+pub const TOOL: str = "convert-anything-md"
+
+@derive(Copy, Eq, Show)
+pub enum FileKind {
+    PdfText,
+    PdfScanned,
+    Docx,
+    Pptx,
+    Xlsx,
+    Odt,
+    Ods,
+    Odp,
+    Csv,
+    Html,
+    Epub,
+    Rtf,
+    Markdown,
+    Plaintext,
+    Image,
+    Vcf,
+    Unknown,
+}
+
+pub fn kind_name(k: FileKind) -> str {
+    match k {
+        .PdfText => "pdf_text",
+        .PdfScanned => "pdf_scanned",
+        .Docx => "docx",
+        .Pptx => "pptx",
+        .Xlsx => "xlsx",
+        .Odt => "odt",
+        .Ods => "ods",
+        .Odp => "odp",
+        .Csv => "csv",
+        .Html => "html",
+        .Epub => "epub",
+        .Rtf => "rtf",
+        .Markdown => "markdown",
+        .Plaintext => "plaintext",
+        .Image => "image",
+        .Vcf => "vcf",
+        .Unknown => "unknown",
+    }
+}
+
+// One extractor's output for one file.
+pub struct Extracted {
+    markdown: str,
+    engine: str,
+    pages: Option<u64>,
+    word_count: u64,
+    warnings: Vec<str>,
+    // (key, yaml scalar) pairs that are added to the front-matter.
+    extra: Vec<(str, str)>,
+}
+
+// Result of running one engine.
+pub enum Attempt {
+    Ok { e: Extracted },
+    Unavailable { msg: str },
+    Failed { msg: str },
+}
+
+// Per-file outcome reported by the CLI.
+pub struct Outcome {
+    source: str,
+    kind: FileKind,
+    ok: bool,
+    output: Option<str>,
+    engine: str,
+    pages: Option<u64>,
+    word_count: u64,
+    duration_ms: u64,
+    warnings: Vec<str>,
+    fallback_chain: Vec<str>,
+    error: Option<str>,
+}
+
+pub fn failed_outcome(source: str, kind: FileKind, error: str) -> Outcome {
+    Outcome {
+        source: source.clone(),
+        kind: kind,
+        ok: false,
+        output: Option.None,
+        engine: "",
+        pages: Option.None,
+        word_count: 0,
+        duration_ms: 0,
+        warnings: Vec.new<str>(),
+        fallback_chain: Vec.new<str>(),
+        error: Option.Some(error.clone()),
+    }
+}
+
+// ---- byte / text helpers ---------------------------------------------------
+
+pub fn is_ws(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 12 || c == 11
+}
+
+pub fn trim_ws(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_ws(s.byte(a)) { a = a + 1 }
+    while b > a && is_ws(s.byte(b - 1)) { b = b - 1 }
+    s[a..b].clone()
+}
+
+pub fn trim_end_ws(s: str) -> str {
+    let b = s.len()
+    while b > 0 && is_ws(s.byte(b - 1)) { b = b - 1 }
+    s[0..b].clone()
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { b.push_byte(c + 32) } else { b.push_byte(c) }
+        i = i + 1
+    }
+    b.to_str() ?? ""
+}
+
+pub fn ascii_upper(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c >= 97 && c <= 122 { b.push_byte(c - 32) } else { b.push_byte(c) }
+        i = i + 1
+    }
+    b.to_str() ?? ""
+}
+
+pub fn starts_with(s: str, prefix: str) -> bool { s.starts_with(prefix) }
+
+pub fn collapsible_space(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 13 }
+
+// Collapse every run of whitespace into one ASCII space and trim the ends.
+pub fn collapse_ws(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let pending = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_ws(c) {
+            if b.len() > 0 { pending = true }
+        } else {
+            if pending {
+                b.push_byte(32)
+                pending = false
+            }
+            b.push_byte(c)
+        }
+        i = i + 1
+    }
+    trim_end_ws(b.to_str() ?? "")
+}
+
+pub fn word_count(s: str) -> u64 {
+    let n: u64 = 0
+    let inword = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if is_ws(c) {
+            inword = false
+        } else if !inword {
+            inword = true
+            n = n + 1
+        }
+        i = i + 1
+    }
+    n
+}
+
+// ---- path helpers ----------------------------------------------------------
+
+pub fn base_name(p: str) -> str {
+    let end = p.len()
+    while end > 0 && p.byte(end - 1) == 47 { end = end - 1 }
+    let i = end
+    while i > 0 && p.byte(i - 1) != 47 { i = i - 1 }
+    p[i..end].clone()
+}
+
+pub fn dir_name(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 { end = end - 1 }
+    let i = end
+    while i > 0 && p.byte(i - 1) != 47 { i = i - 1 }
+    if i == 0 { return "." }
+    let d = i
+    while d > 1 && p.byte(d - 1) == 47 { d = d - 1 }
+    if d == 0 { return "/" }
+    p[0..d].clone()
+}
+
+// Extension with the leading dot, lower-cased; "" when there is none.
+pub fn ext_lower(p: str) -> str {
+    let name = base_name(p)
+    let dot = find_last_byte(name, 46)
+    if dot < 0 { return "" }
+    let idx = dot.to_u64()
+    if idx == 0 { return "" }
+    ascii_lower(name[idx..name.len()].clone())
+}
+
+pub fn find_first_byte(s: str, target: u8) -> i64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == target { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+pub fn find_last_byte(s: str, target: u8) -> i64 {
+    let i = s.len()
+    while i > 0 {
+        if s.byte(i - 1) == target { return (i - 1).to_i64() }
+        i = i - 1
+    }
+    -1
+}
+
+pub fn file_stem(p: str) -> str {
+    let name = base_name(p)
+    let dot = find_last_byte(name, 46)
+    if dot <= 0 { return name }
+    let idx = dot.to_u64()
+    name[0..idx].clone()
+}
+
+pub fn is_illegal_stem_byte(c: u8) -> bool {
+    c < 32 || c == 127 || c == 60 || c == 62 || c == 58 || c == 34 || c == 47 || c == 92 || c == 124 || c == 63 || c == 42
+}
+
+// Python Path.stem cleaned for cross-platform output names.
+pub fn safe_stem(p: str) -> str {
+    let raw = file_stem(p)
+    let replaced = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if is_illegal_stem_byte(c) { replaced.push_byte(95) } else { replaced.push_byte(c) }
+    }
+    let s1 = replaced.to_str() ?? ""
+    let collapsed = collapse_ws(s1)
+    let trimmed = trim_dots_spaces(collapsed)
+    let final = if trimmed.is_empty() { "converted".clone() } else { trimmed }
+    if final.len() > 200 { return final[0..200].clone() }
+    final
+}
+
+pub fn trim_dots_spaces(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s.byte(a) == 32 || s.byte(a) == 46) { a = a + 1 }
+    while b > a && (s.byte(b - 1) == 32 || s.byte(b - 1) == 46) { b = b - 1 }
+    s[a..b].clone()
+}
+
+// Strip a trailing " (n)" counter suffix (used for --overwrite and naming).
+pub fn strip_counter(stem: str) -> str {
+    if !stem.ends_with(")") { return stem.clone() }
+    let open = find_last_byte(stem, 40)
+    if open < 0 { return stem.clone() }
+    let o = open.to_u64()
+    if o == 0 || stem.byte(o - 1) != 32 { return stem.clone() }
+    let inner = stem[o + 1..stem.len() - 1].clone()
+    if inner.is_empty() { return stem.clone() }
+    for i in 0..inner.len() {
+        let c = inner.byte(i)
+        if c < 48 || c > 57 { return stem.clone() }
+    }
+    stem[0..o - 1].clone()
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    if b.starts_with("/") { return b.clone() }
+    if a.ends_with("/") { return "$a$b" }
+    "$a/$b"
+}
+
+// Lexical normalization: collapse //, drop /./ and resolve /../ where possible.
+pub fn normalize_path(p: str) -> str {
+    let abs = p.starts_with("/")
+    let parts = p.split("/")
+    let stack = Vec.new<str>()
+    for part in parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if stack.len() > 0 && stack[stack.len() - 1] != ".." {
+                let _ = stack.pop() ?? ""
+                continue
+            }
+            if abs { continue }
+        }
+        stack.push(part.clone())
+    }
+    let joined = std.text.join(stack, "/")
+    if abs { return "/$joined" }
+    if joined.is_empty() { return "." }
+    joined
+}
+
+// ---- hashing / formatting --------------------------------------------------
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(hex_digit(b >> 4))
+        out.push_byte(hex_digit(b & 15))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn hex_digit(v: u8) -> u8 {
+    if v < 10 { 48 + v } else { 87 + v }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let d = std.crypto.sha256(data)
+    hex_lower(d)
+}
+
+pub fn push_u64(mut out: str, n: u64) {
+    std.text.push_u64(mut out, n)
+}
+
+// ---- timestamp -------------------------------------------------------------
+
+pub fn now_iso_local() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    let ts = std.time.Timestamp { ns: ns }
+    let ud = std.time.utc(ts)
+    let ld = std.time.local(ts) ?? ud
+    let base = std.time.format_civil(ld, "%Y-%m-%dT%H:%M:%S")
+    let u_secs = std.time.days_from_civil(ud.date) * 86400 + ud.time.hour.to_i64() * 3600 + ud.time.minute.to_i64() * 60 + ud.time.second.to_i64()
+    let l_secs = std.time.days_from_civil(ld.date) * 86400 + ld.time.hour.to_i64() * 3600 + ld.time.minute.to_i64() * 60 + ld.time.second.to_i64()
+    let off = l_secs - u_secs
+    let sign = if off < 0 { "-" } else { "+" }
+    let mag = if off < 0 { -off } else { off }
+    let hh = mag / 3600
+    let mm = (mag % 3600) / 60
+    let s = "$base$sign"
+    let out = s.clone()
+    if hh < 10 { out.push("0") }
+    let hb = std.bytes.Bytes.new()
+    hb.push_u64(hh.to_u64())
+    out.push(hb.to_str() ?? "")
+    out.push(":")
+    if mm < 10 { out.push("0") }
+    let mb = std.bytes.Bytes.new()
+    mb.push_u64(mm.to_u64())
+    out.push(mb.to_str() ?? "")
+    out
+}
+
+// ---- YAML front-matter -----------------------------------------------------
+
+pub fn yaml_needs_quotes(s: str) -> bool {
+    if s.is_empty() { return true }
+    if is_ws(s.byte(0)) || is_ws(s.byte(s.len() - 1)) { return true }
+    let first = s.byte(0)
+    if first == 34 || first == 39 || first == 35 || first == 38 || first == 42 || first == 33 || first == 124 || first == 62 || first == 37 || first == 64 || first == 96 || first == 45 || first == 63 || first == 58 || first == 91 || first == 93 || first == 123 || first == 125 || first == 44 { return true }
+    let lower = ascii_lower(s)
+    if lower == "true" || lower == "false" || lower == "null" || lower == "yes" || lower == "no" || lower == "on" || lower == "off" || lower == "~" { return true }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < 32 || c == 127 { return true }
+        if c == 58 && i + 1 < s.len() && s.byte(i + 1) == 32 { return true }
+        if c == 35 && i > 0 && s.byte(i - 1) == 32 { return true }
+        i = i + 1
+    }
+    false
+}
+
+pub fn yaml_scalar(s: str) -> str {
+    if !yaml_needs_quotes(s) { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { out.push_str("\\\"") } else if c == 92 { out.push_str("\\\\") } else if c == 10 { out.push_str("\\n") } else if c == 13 { out.push_str("\\r") } else if c == 9 { out.push_str("\\t") } else { out.push_byte(c) }
+    }
+    out.push_byte(34)
+    out.to_str() ?? ""
+}
+
+pub fn push_yaml_key(mut out: str, key: str, value: str) {
+    out.push("$key: ${yaml_scalar(value)}\n")
+}
+
+pub fn push_yaml_list(mut out: str, key: str, items: [str]) {
+    if items.len() == 0 {
+        out.push("$key: []\n")
+        return
+    }
+    out.push("$key:\n")
+    for item in items {
+        out.push("- ${yaml_scalar(item)}\n")
+    }
+}
+
+pub fn build_frontmatter(
+    source: str,
+    source_name: str,
+    sha_hex: str,
+    engine: str,
+    chain: [str],
+    pages: Option<u64>,
+    words: u64,
+    duration_ms: u64,
+    warnings: [str],
+    extra: [(str, str)],
+) -> str needs { std.sys.Clock } {
+    let out = "---\n"
+    push_yaml_key(mut out, "source", source)
+    push_yaml_key(mut out, "source_name", source_name)
+    push_yaml_key(mut out, "source_sha256", sha_hex)
+    push_yaml_key(mut out, "converted_at", now_iso_local())
+    push_yaml_key(mut out, "converter", "$TOOL@$VERSION")
+    push_yaml_key(mut out, "engine", engine)
+    push_yaml_list(mut out, "fallback_chain", chain)
+    if pages is .Some(p) { out.push("pages: $p\n") }
+    out.push("word_count: $words\n")
+    out.push("duration_ms: $duration_ms\n")
+    push_yaml_list(mut out, "warnings", warnings)
+    for pair in extra {
+        let (k, v) = pair
+        push_yaml_key(mut out, k, v)
+    }
+    out.push("---\n\n")
+    out
+}
